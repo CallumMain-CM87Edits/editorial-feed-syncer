@@ -33,9 +33,21 @@ const ENERGY_KEYWORDS = [
   "acorn",
 ];
 
+const ENERGY_COMMITTEES = [
+  "energy security and net zero",
+  "environmental audit",
+  "industry and regulators",
+  "environment and climate change",
+  "science, innovation and technology",
+  "scottish affairs",
+];
+
 function matchesEnergy(text) {
   const hay = (text || "").toLowerCase();
-  return ENERGY_KEYWORDS.some((kw) => hay.includes(kw));
+  return (
+    ENERGY_KEYWORDS.some((kw) => hay.includes(kw)) ||
+    ENERGY_COMMITTEES.some((c) => hay.includes(c))
+  );
 }
 
 function decodeXml(raw) {
@@ -49,69 +61,108 @@ function decodeXml(raw) {
     .trim();
 }
 
-function isPolicyPaper(title, summary, link) {
+function isStrictPolicyPaper(title, summary, link) {
+  const titleLower = (title || "").toLowerCase().trim();
   const hay = `${title} ${summary} ${link}`.toLowerCase();
-  const excluded =
+
+  // Exclude non-policy GOV.UK prefixes and categories explicitly
+  const excludedPrefix =
+    titleLower.startsWith("guidance:") ||
+    titleLower.startsWith("notice:") ||
+    titleLower.startsWith("press release:") ||
+    titleLower.startsWith("news story:") ||
+    titleLower.startsWith("open consultation:") ||
+    titleLower.startsWith("closed consultation:") ||
+    titleLower.startsWith("decision:") ||
+    titleLower.startsWith("correspondence:") ||
+    titleLower.startsWith("transparency data:") ||
+    titleLower.startsWith("research and analysis:") ||
+    titleLower.startsWith("official statistics:") ||
+    titleLower.startsWith("national statistics:");
+
+  if (excludedPrefix) return false;
+
+  const excludedHay =
     hay.includes("press release") ||
     hay.includes("news story") ||
     hay.includes("open consultation") ||
     hay.includes("closed consultation") ||
-    hay.includes("transparency") ||
     hay.includes("freedom of information") ||
     hay.includes("official statistics") ||
     hay.includes("national statistics");
 
-  if (excluded && !hay.includes("policy paper")) return false;
+  if (excludedHay && !titleLower.startsWith("policy paper:")) return false;
+
   return (
+    titleLower.startsWith("policy paper:") ||
     hay.includes("policy paper") ||
     hay.includes("policy-paper") ||
     hay.includes("policy update") ||
+    hay.includes("white paper") ||
     hay.includes("strategy") ||
-    hay.includes("framework") ||
     hay.includes("action plan") ||
-    hay.includes("roadmap") ||
-    hay.includes("/government/publications/") ||
-    hay.includes("policy")
+    hay.includes("roadmap")
   );
+}
+
+function getCommitteeNames(item) {
+  if (Array.isArray(item?.committees) && item.committees.length > 0) {
+    return item.committees
+      .map((c) => c?.name)
+      .filter(Boolean)
+      .join(", ");
+  }
+  if (item?.committee?.name) return item.committee.name;
+  return "";
 }
 
 async function fetchLiveFeeds() {
   const radarItems = [];
   const reportItems = [];
 
-  for (const apiUrl of [
-    "https://committees-api.parliament.uk/api/Events?take=30",
-    "https://committees-api.parliament.uk/api/CommitteeEvents?take=30",
-  ]) {
-    try {
-      const res = await fetch(apiUrl, {
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-        },
-      });
-      console.log("[syncer] parliament endpoint status", {
-        url: apiUrl,
-        ok: res.ok,
-        status: res.status,
-      });
-      if (!res.ok) continue;
+  // 1. UK Parliament Committee Events (/api/Events is the valid Committees API v1 endpoint)
+  const fromDate = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+  const eventsUrl = `https://committees-api.parliament.uk/api/Events?FromDate=${fromDate}&take=50`;
+
+  try {
+    const res = await fetch(eventsUrl, {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
+      },
+    });
+    console.log(`[syncer] parliament events status=${res.status} ok=${res.ok}`);
+
+    if (res.ok) {
       const data = await res.json();
       const list = Array.isArray(data?.items) ? data.items : [];
-      console.log("[syncer] parliament raw items count", {
-        url: apiUrl,
-        rawCount: list.length,
-        sampleTitles: list.slice(0, 5).map((ev) => ev?.title || ""),
-      });
+      const sample = list
+        .slice(0, 5)
+        .map((ev) => `${getCommitteeNames(ev)} :: ${ev?.title || ev?.name || ""}`)
+        .join(" | ");
+      console.log(
+        `[syncer] parliament events rawCount=${list.length} totalResults=${data?.totalResults ?? "?"} sample=${sample}`
+      );
 
       for (const ev of list) {
-        const commName = ev?.committee?.name || "UK Parliament Committee";
-        const title = ev?.title
-          ? `${commName} — ${ev.title}`
-          : `${commName} — Committee Session`;
-        if (!matchesEnergy(`${title} ${ev?.location || ""}`) || !ev?.startDate) {
+        const commName = getCommitteeNames(ev) || "UK Parliament Committee";
+        const eventTitle = ev?.title || ev?.name || "Committee Session";
+        const fullTitle = `${commName} — ${eventTitle}`;
+        const locationText =
+          typeof ev?.location === "string"
+            ? ev.location
+            : ev?.location?.name || "";
+        const activityText = Array.isArray(ev?.activities)
+          ? ev.activities.map((a) => a?.title || a?.description || "").join(" ")
+          : "";
+
+        if (!matchesEnergy(`${fullTitle} ${locationText} ${activityText}`)) {
           continue;
         }
+        if (!ev?.startDate) continue;
+
         const dateIso = String(ev.startDate).slice(0, 10);
         const timeLabel = String(ev.startDate).includes("T")
           ? `${String(ev.startDate).slice(11, 16)} GMT`
@@ -119,30 +170,111 @@ async function fetchLiveFeeds() {
 
         radarItems.push({
           id: `uk-ev-${ev.id ?? dateIso}-${radarItems.length}`,
-          title,
+          title: fullTitle,
           source: "UK Parliament",
           region: "UK",
           parliament: "UK_PARL",
           category: "Policy & Regulation",
           dateIso,
           timeLabel,
-          summary: ev.location
-            ? `Scheduled at ${ev.location}.`
+          summary: locationText
+            ? `Scheduled at ${locationText}.`
             : "UK Parliament committee event.",
-          url: "https://committees.parliament.uk",
+          url: ev?.id
+            ? `https://committees.parliament.uk/event/${ev.id}/formal-meeting/`
+            : "https://committees.parliament.uk",
           liveStreamUrl: "https://www.parliamentlive.tv/Commons",
           committeeOrBody: commName,
-          location: ev.location || "Westminster, London",
+          location: locationText || "Westminster, London",
         });
       }
-    } catch (err) {
-      console.error("[syncer] parliament fetch error", {
-        url: apiUrl,
-        error: err instanceof Error ? err.message : String(err),
-      });
     }
+  } catch (err) {
+    console.error(
+      `[syncer] parliament events error=${err instanceof Error ? err.message : String(err)}`
+    );
   }
 
+  // 2. UK Parliament Committee Publications / Reports (/api/Publications)
+  const pubsUrl = "https://committees-api.parliament.uk/api/Publications?take=50";
+  try {
+    const pubRes = await fetch(pubsUrl, {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
+      },
+    });
+    console.log(
+      `[syncer] parliament publications status=${pubRes.status} ok=${pubRes.ok}`
+    );
+
+    if (pubRes.ok) {
+      const pubData = await pubRes.json();
+      const pubs = Array.isArray(pubData?.items) ? pubData.items : [];
+      const pubSample = pubs
+        .slice(0, 5)
+        .map((p) => `${getCommitteeNames(p)} :: ${p?.description || p?.title || ""}`)
+        .join(" | ");
+      console.log(
+        `[syncer] parliament publications rawCount=${pubs.length} sample=${pubSample}`
+      );
+
+      for (const pub of pubs) {
+        const commName = getCommitteeNames(pub) || "UK Parliament Committee";
+        const pubTitle = pub?.description || pub?.title || "";
+        const pubType =
+          pub?.publicationType?.name ||
+          pub?.type?.name ||
+          "Committee Publication";
+        const businessTitle = Array.isArray(pub?.businesses)
+          ? pub.businesses.map((b) => b?.title || "").join(" ")
+          : "";
+
+        if (!pubTitle) continue;
+        if (!matchesEnergy(`${commName} ${pubTitle} ${businessTitle}`)) {
+          continue;
+        }
+
+        // Skip oral/written evidence transcripts if focusing on reports/papers
+        const typeLower = pubType.toLowerCase();
+        if (
+          typeLower.includes("oral evidence") ||
+          typeLower.includes("written evidence")
+        ) {
+          continue;
+        }
+
+        const rawDate =
+          pub?.publicationStartDate ||
+          pub?.publishedDate ||
+          pub?.createdDate ||
+          new Date().toISOString();
+        const publishedIso = String(rawDate).slice(0, 10);
+        const pubUrl = pub?.id
+          ? `https://committees.parliament.uk/publications/${pub.id}/documents/`
+          : `https://committees.parliament.uk/publications/?SearchTerm=${encodeURIComponent(pubTitle.slice(0, 60))}`;
+
+        reportItems.push({
+          id: `uk-pub-${pub.id ?? publishedIso}-${reportItems.length}`,
+          title: `${commName}: ${pubTitle}`,
+          source: "UK Parliament Committee",
+          region: "UK",
+          parliament: "UK_PARL",
+          category: "Policy & Regulation",
+          publishedIso,
+          summary: `${pubType}${businessTitle ? ` — ${businessTitle}` : ""}.`,
+          url: pubUrl,
+          docType: pubType,
+        });
+      }
+    }
+  } catch (err) {
+    console.error(
+      `[syncer] parliament publications error=${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  // 3. DESNZ GOV.UK Atom Feed (Tightened to strict policy papers)
   try {
     const desnzUrl =
       "https://www.gov.uk/government/organisations/department-for-energy-security-and-net-zero.atom";
@@ -152,25 +284,25 @@ async function fetchLiveFeeds() {
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log("[syncer] desnz atom status", {
-      ok: desnzRes.ok,
-      status: desnzRes.status,
-    });
+    console.log(
+      `[syncer] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`
+    );
+
     if (desnzRes.ok) {
       const xml = await desnzRes.text();
-      const allEntries = Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g));
-      const entries = allEntries.slice(0, 35);
-      console.log("[syncer] desnz raw entries count", {
-        totalEntries: allEntries.length,
-        slicedEntries: entries.length,
-      });
+      const allEntries = Array.from(
+        xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)
+      );
+      const entries = allEntries.slice(0, 40);
 
       let energyPassed = 0;
       let policyPaperPassed = 0;
 
       for (let i = 0; i < entries.length; i++) {
         const block = entries[i][1] || "";
-        const title = decodeXml(block.match(/<title>([\s\S]*?)<\/title>/)?.[1]);
+        const title = decodeXml(
+          block.match(/<title>([\s\S]*?)<\/title>/)?.[1]
+        );
         const summary = decodeXml(
           block.match(/<summary>([\s\S]*?)<\/summary>/)?.[1] ||
             block.match(/<content>([\s\S]*?)<\/content>/)?.[1]
@@ -185,7 +317,7 @@ async function fetchLiveFeeds() {
         if (!title) continue;
         if (!matchesEnergy(`${title} ${summary}`)) continue;
         energyPassed += 1;
-        if (!isPolicyPaper(title, summary, link)) continue;
+        if (!isStrictPolicyPaper(title, summary, link)) continue;
         policyPaperPassed += 1;
 
         const dt = updatedRaw ? new Date(updatedRaw) : new Date();
@@ -209,21 +341,19 @@ async function fetchLiveFeeds() {
         });
       }
 
-      console.log("[syncer] desnz filter breakdown", {
-        energyPassed,
-        policyPaperPassed,
-      });
+      console.log(
+        `[syncer] desnz total=${allEntries.length} energyPassed=${energyPassed} policyPaperPassed=${policyPaperPassed}`
+      );
     }
   } catch (err) {
-    console.error("[syncer] desnz fetch error", {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    console.error(
+      `[syncer] desnz fetch error=${err instanceof Error ? err.message : String(err)}`
+    );
   }
 
-  console.log("[syncer] totals before D1 upsert", {
-    radarFetched: radarItems.length,
-    reportsFetched: reportItems.length,
-  });
+  console.log(
+    `[syncer] totals radarFetched=${radarItems.length} reportsFetched=${reportItems.length}`
+  );
 
   return { radarItems, reportItems };
 }
@@ -342,10 +472,9 @@ async function syncFeedsToD1(env) {
     ),
   ]);
 
-  console.log("[syncer] sync finished", {
-    radarSaved: radarStmts.length,
-    reportsSaved: reportStmts.length,
-  });
+  console.log(
+    `[syncer] sync finished radarSaved=${radarStmts.length} reportsSaved=${reportStmts.length}`
+  );
 
   return {
     d1Connected: true,
@@ -358,10 +487,9 @@ async function syncFeedsToD1(env) {
 
 export default {
   async scheduled(controller, env, ctx) {
-    console.log("[syncer] cron triggered", {
-      cron: controller.cron,
-      scheduledTime: new Date(controller.scheduledTime).toISOString(),
-    });
+    console.log(
+      `[syncer] cron triggered cron=${controller.cron} scheduledTime=${new Date(controller.scheduledTime).toISOString()}`
+    );
     ctx.waitUntil(syncFeedsToD1(env));
   },
 

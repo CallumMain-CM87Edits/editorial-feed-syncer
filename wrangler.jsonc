@@ -1,0 +1,17 @@
+{
+  "name": "editorial-feed-syncer",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-15",
+  "assets": {
+    "directory": "."
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_id": "b26a6600-c267-4aca-8d0c-e33faa02e35c"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/30 * * * *"]
+  }
+}

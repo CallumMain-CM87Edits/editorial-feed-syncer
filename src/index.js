@@ -16,7 +16,9 @@ const ENERGY_KEYWORDS = [
   "gas",
   "nuclear",
   "interconnector",
+  "interconnectors",
   "heat network",
+  "heat networks",
   "ofgem",
   "neso",
   "nsta",
@@ -31,45 +33,84 @@ const ENERGY_KEYWORDS = [
   "licensing",
   "transmission",
   "acorn",
-  "power",
-  "electricity",
-  "renewable",
-  "renewables",
-  "climate",
-  "emissions",
-  "fuel",
+  "epl",
+  "energy profits levy",
+  "smr",
+  "sizewell",
   "battery",
   "storage",
-  "solar",
-  "heat",
-  "supply",
-  "market",
-  "bill",
-  "levy",
-  "transition",
-  "industry",
-  "industrial",
 ];
 
-const ENERGY_COMMITTEES = [
+const CORE_ENERGY_COMMITTEES = [
   "energy security and net zero",
   "environmental audit",
   "industry and regulators",
   "environment and climate change",
-  "science, innovation and technology",
   "scottish affairs",
-  "welsh affairs",
-  "transport",
-  "treasury",
-  "business and trade",
 ];
 
 function matchesEnergy(text) {
   const hay = (text || "").toLowerCase();
   return (
     ENERGY_KEYWORDS.some((kw) => hay.includes(kw)) ||
-    ENERGY_COMMITTEES.some((c) => hay.includes(c))
+    CORE_ENERGY_COMMITTEES.some((c) => hay.includes(c))
   );
+}
+
+function classifyEventCategory(text) {
+  const hay = (text || "").toLowerCase();
+  if (
+    hay.includes("nuclear") ||
+    hay.includes("smr") ||
+    hay.includes("sizewell")
+  ) {
+    return "Nuclear";
+  }
+  if (
+    hay.includes("wind") ||
+    hay.includes("offshore") ||
+    hay.includes("scotwind") ||
+    hay.includes("celtic sea") ||
+    hay.includes("cfd") ||
+    hay.includes("floating wind")
+  ) {
+    return "Offshore Wind & Renewables";
+  }
+  if (
+    hay.includes("hydrogen") ||
+    hay.includes("ccs") ||
+    hay.includes("ccus") ||
+    hay.includes("acorn") ||
+    hay.includes("grangemouth") ||
+    hay.includes("heat network")
+  ) {
+    return "Hydrogen & CCUS";
+  }
+  if (
+    hay.includes("north sea") ||
+    hay.includes("ukcs") ||
+    hay.includes("oil") ||
+    hay.includes("gas") ||
+    hay.includes("decommissioning") ||
+    hay.includes("licensing") ||
+    hay.includes("nsta") ||
+    hay.includes("epl") ||
+    hay.includes("energy profits levy")
+  ) {
+    return "Oil & Gas";
+  }
+  if (
+    hay.includes("grid") ||
+    hay.includes("neso") ||
+    hay.includes("ofgem") ||
+    hay.includes("transmission") ||
+    hay.includes("interconnector") ||
+    hay.includes("battery") ||
+    hay.includes("storage")
+  ) {
+    return "Grid & Power";
+  }
+  return "Policy & Regulation";
 }
 
 function decodeXml(raw) {
@@ -83,40 +124,81 @@ function decodeXml(raw) {
     .trim();
 }
 
-function isStrictPolicyPaper(title, summary, link) {
-  const titleLower = (title || "").toLowerCase().trim();
-  const hay = `${title} ${summary} ${link}`.toLowerCase();
+function isCorrespondenceOrNoise(title, summary, pubType, link) {
+  const t = (title || "").toLowerCase().trim();
+  const s = (summary || "").toLowerCase().trim();
+  const pt = (pubType || "").toLowerCase().trim();
+  const l = (link || "").toLowerCase().trim();
+  const combined = `${t} ${s} ${pt} ${l}`;
 
-  // Exclude clear non-policy prefixes
-  const excludedPrefix =
-    titleLower.startsWith("guidance:") ||
-    titleLower.startsWith("notice:") ||
-    titleLower.startsWith("press release:") ||
-    titleLower.startsWith("news story:") ||
-    titleLower.startsWith("open consultation:") ||
-    titleLower.startsWith("closed consultation:") ||
-    titleLower.startsWith("decision:") ||
-    titleLower.startsWith("correspondence:") ||
-    titleLower.startsWith("transparency data:") ||
-    titleLower.startsWith("official statistics:") ||
-    titleLower.startsWith("national statistics:");
+  if (
+    pt.includes("correspondence") ||
+    pt.includes("letter") ||
+    pt.includes("oral evidence") ||
+    pt.includes("written evidence") ||
+    pt.includes("transcript")
+  ) {
+    return true;
+  }
 
-  if (excludedPrefix) return false;
+  if (
+    t.startsWith("correspondence") ||
+    t.includes(": correspondence") ||
+    t.includes(": letter from") ||
+    t.includes(": letter to") ||
+    t.startsWith("letter from") ||
+    t.startsWith("letter to") ||
+    s.startsWith("correspondence") ||
+    s.startsWith("letter from") ||
+    s.startsWith("letter to") ||
+    combined.includes("correspondence from") ||
+    combined.includes("correspondence to") ||
+    combined.includes("correspondence with")
+  ) {
+    return true;
+  }
 
-  const excludedHay =
-    hay.includes("press release") ||
-    hay.includes("news story") ||
-    hay.includes("open consultation") ||
-    hay.includes("closed consultation") ||
-    hay.includes("freedom of information") ||
-    hay.includes("official statistics") ||
-    hay.includes("national statistics");
+  if (
+    t.startsWith("guidance:") ||
+    t.startsWith("notice:") ||
+    t.startsWith("press release:") ||
+    t.startsWith("news story:") ||
+    t.startsWith("open consultation:") ||
+    t.startsWith("closed consultation:") ||
+    t.startsWith("decision:") ||
+    t.startsWith("transparency data:") ||
+    t.startsWith("official statistics:") ||
+    t.startsWith("national statistics:") ||
+    combined.includes("press release") ||
+    combined.includes("news story") ||
+    combined.includes("open consultation") ||
+    combined.includes("closed consultation") ||
+    combined.includes("freedom of information") ||
+    combined.includes("official statistics") ||
+    combined.includes("national statistics")
+  ) {
+    return true;
+  }
 
-  if (excludedHay && !titleLower.startsWith("policy paper:")) return false;
+  return false;
+}
+
+function isPolicyOrCommitteeReport(title, summary, pubType, link) {
+  if (isCorrespondenceOrNoise(title, summary, pubType, link)) {
+    return false;
+  }
+
+  const t = (title || "").toLowerCase().trim();
+  const s = (summary || "").toLowerCase().trim();
+  const pt = (pubType || "").toLowerCase().trim();
+  const l = (link || "").toLowerCase().trim();
+  const hay = `${t} ${s} ${pt} ${l}`;
 
   return (
-    titleLower.startsWith("policy paper:") ||
-    titleLower.startsWith("research and analysis:") ||
+    t.startsWith("policy paper:") ||
+    pt.includes("report") ||
+    pt.includes("government response") ||
+    pt.includes("special report") ||
     hay.includes("policy paper") ||
     hay.includes("policy-paper") ||
     hay.includes("policy update") ||
@@ -124,7 +206,7 @@ function isStrictPolicyPaper(title, summary, link) {
     hay.includes("strategy") ||
     hay.includes("action plan") ||
     hay.includes("roadmap") ||
-    hay.includes("report")
+    hay.includes("committee report")
   );
 }
 
@@ -143,11 +225,11 @@ async function fetchLiveFeeds() {
   const radarItems = [];
   const reportItems = [];
 
-  // 1. UK Parliament Committee Events (look back 30 days and take up to 100 items)
-  const fromDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
+  // 1. UK Parliament Committee Events (past 14 days + upcoming, up to 60 items)
+  const fromDate = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000)
     .toISOString()
     .slice(0, 10);
-  const eventsUrl = `https://committees-api.parliament.uk/api/Events?FromDate=${fromDate}&take=100`;
+  const eventsUrl = `https://committees-api.parliament.uk/api/Events?FromDate=${fromDate}&take=60`;
 
   try {
     const res = await fetch(eventsUrl, {
@@ -176,16 +258,16 @@ async function fetchLiveFeeds() {
         const activityText = Array.isArray(ev?.activities)
           ? ev.activities.map((a) => a?.title || a?.description || "").join(" ")
           : "";
+        const combinedText = `${fullTitle} ${locationText} ${activityText}`;
 
-        if (!matchesEnergy(`${fullTitle} ${locationText} ${activityText}`)) {
-          continue;
-        }
+        if (!matchesEnergy(combinedText)) continue;
         if (!ev?.startDate) continue;
 
         const dateIso = String(ev.startDate).slice(0, 10);
         const timeLabel = String(ev.startDate).includes("T")
           ? `${String(ev.startDate).slice(11, 16)} GMT`
           : "00:00 GMT";
+        const category = classifyEventCategory(combinedText);
 
         radarItems.push({
           id: `uk-ev-${ev.id ?? dateIso}-${radarItems.length}`,
@@ -193,7 +275,7 @@ async function fetchLiveFeeds() {
           source: "UK Parliament",
           region: "UK",
           parliament: "UK_PARL",
-          category: "Policy & Regulation",
+          category,
           dateIso,
           timeLabel,
           summary: locationText
@@ -214,8 +296,8 @@ async function fetchLiveFeeds() {
     );
   }
 
-  // 2. UK Parliament Committee Publications / Reports (/api/Publications take=100)
-  const pubsUrl = "https://committees-api.parliament.uk/api/Publications?take=100";
+  // 2. UK Parliament Committee Reports & Policy Publications (/api/Publications)
+  const pubsUrl = "https://committees-api.parliament.uk/api/Publications?take=60";
   try {
     const pubRes = await fetch(pubsUrl, {
       headers: {
@@ -230,9 +312,7 @@ async function fetchLiveFeeds() {
     if (pubRes.ok) {
       const pubData = await pubRes.json();
       const pubs = Array.isArray(pubData?.items) ? pubData.items : [];
-      console.log(
-        `[syncer] parliament publications rawCount=${pubs.length}`
-      );
+      console.log(`[syncer] parliament publications rawCount=${pubs.length}`);
 
       for (const pub of pubs) {
         const commName = getCommitteeNames(pub) || "UK Parliament Committee";
@@ -244,9 +324,11 @@ async function fetchLiveFeeds() {
         const businessTitle = Array.isArray(pub?.businesses)
           ? pub.businesses.map((b) => b?.title || "").join(" ")
           : "";
+        const combinedText = `${commName} ${pubTitle} ${businessTitle} ${pubType}`;
 
         if (!pubTitle) continue;
-        if (!matchesEnergy(`${commName} ${pubTitle} ${businessTitle}`)) {
+        if (!matchesEnergy(combinedText)) continue;
+        if (!isPolicyOrCommitteeReport(pubTitle, businessTitle, pubType, "")) {
           continue;
         }
 
@@ -266,7 +348,7 @@ async function fetchLiveFeeds() {
           source: "UK Parliament Committee",
           region: "UK",
           parliament: "UK_PARL",
-          category: "Policy & Regulation",
+          category: classifyEventCategory(combinedText),
           publishedIso,
           summary: `${pubType}${businessTitle ? ` — ${businessTitle}` : ""}.`,
           url: pubUrl,
@@ -280,7 +362,7 @@ async function fetchLiveFeeds() {
     );
   }
 
-  // 3. DESNZ GOV.UK Atom Feed (up to 60 entries)
+  // 3. DESNZ GOV.UK Atom Feed (policy papers/strategies/roadmaps only; no correspondence/noise)
   try {
     const desnzUrl =
       "https://www.gov.uk/government/organisations/department-for-energy-security-and-net-zero.atom";
@@ -299,7 +381,7 @@ async function fetchLiveFeeds() {
       const allEntries = Array.from(
         xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)
       );
-      const entries = allEntries.slice(0, 60);
+      const entries = allEntries.slice(0, 45);
 
       let energyPassed = 0;
       let policyPaperPassed = 0;
@@ -323,7 +405,9 @@ async function fetchLiveFeeds() {
         if (!title) continue;
         if (!matchesEnergy(`${title} ${summary}`)) continue;
         energyPassed += 1;
-        if (!isStrictPolicyPaper(title, summary, link)) continue;
+        if (!isPolicyOrCommitteeReport(title, summary, "Policy paper", link)) {
+          continue;
+        }
         policyPaperPassed += 1;
 
         const dt = updatedRaw ? new Date(updatedRaw) : new Date();
@@ -337,7 +421,7 @@ async function fetchLiveFeeds() {
           source: "DESNZ (Policy Paper)",
           region: "UK",
           parliament: "UK_PARL",
-          category: "Policy & Regulation",
+          category: classifyEventCategory(`${title} ${summary}`),
           publishedIso,
           summary: summary || "DESNZ policy paper.",
           url:

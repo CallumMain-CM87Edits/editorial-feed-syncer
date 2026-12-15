@@ -31,6 +31,24 @@ const ENERGY_KEYWORDS = [
   "licensing",
   "transmission",
   "acorn",
+  "power",
+  "electricity",
+  "renewable",
+  "renewables",
+  "climate",
+  "emissions",
+  "fuel",
+  "battery",
+  "storage",
+  "solar",
+  "heat",
+  "supply",
+  "market",
+  "bill",
+  "levy",
+  "transition",
+  "industry",
+  "industrial",
 ];
 
 const ENERGY_COMMITTEES = [
@@ -40,6 +58,10 @@ const ENERGY_COMMITTEES = [
   "environment and climate change",
   "science, innovation and technology",
   "scottish affairs",
+  "welsh affairs",
+  "transport",
+  "treasury",
+  "business and trade",
 ];
 
 function matchesEnergy(text) {
@@ -65,7 +87,7 @@ function isStrictPolicyPaper(title, summary, link) {
   const titleLower = (title || "").toLowerCase().trim();
   const hay = `${title} ${summary} ${link}`.toLowerCase();
 
-  // Exclude non-policy GOV.UK prefixes and categories explicitly
+  // Exclude clear non-policy prefixes
   const excludedPrefix =
     titleLower.startsWith("guidance:") ||
     titleLower.startsWith("notice:") ||
@@ -76,7 +98,6 @@ function isStrictPolicyPaper(title, summary, link) {
     titleLower.startsWith("decision:") ||
     titleLower.startsWith("correspondence:") ||
     titleLower.startsWith("transparency data:") ||
-    titleLower.startsWith("research and analysis:") ||
     titleLower.startsWith("official statistics:") ||
     titleLower.startsWith("national statistics:");
 
@@ -95,13 +116,15 @@ function isStrictPolicyPaper(title, summary, link) {
 
   return (
     titleLower.startsWith("policy paper:") ||
+    titleLower.startsWith("research and analysis:") ||
     hay.includes("policy paper") ||
     hay.includes("policy-paper") ||
     hay.includes("policy update") ||
     hay.includes("white paper") ||
     hay.includes("strategy") ||
     hay.includes("action plan") ||
-    hay.includes("roadmap")
+    hay.includes("roadmap") ||
+    hay.includes("report")
   );
 }
 
@@ -120,11 +143,11 @@ async function fetchLiveFeeds() {
   const radarItems = [];
   const reportItems = [];
 
-  // 1. UK Parliament Committee Events (/api/Events is the valid Committees API v1 endpoint)
-  const fromDate = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+  // 1. UK Parliament Committee Events (look back 30 days and take up to 100 items)
+  const fromDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
     .toISOString()
     .slice(0, 10);
-  const eventsUrl = `https://committees-api.parliament.uk/api/Events?FromDate=${fromDate}&take=50`;
+  const eventsUrl = `https://committees-api.parliament.uk/api/Events?FromDate=${fromDate}&take=100`;
 
   try {
     const res = await fetch(eventsUrl, {
@@ -138,12 +161,8 @@ async function fetchLiveFeeds() {
     if (res.ok) {
       const data = await res.json();
       const list = Array.isArray(data?.items) ? data.items : [];
-      const sample = list
-        .slice(0, 5)
-        .map((ev) => `${getCommitteeNames(ev)} :: ${ev?.title || ev?.name || ""}`)
-        .join(" | ");
       console.log(
-        `[syncer] parliament events rawCount=${list.length} totalResults=${data?.totalResults ?? "?"} sample=${sample}`
+        `[syncer] parliament events rawCount=${list.length} totalResults=${data?.totalResults ?? "?"}`
       );
 
       for (const ev of list) {
@@ -195,8 +214,8 @@ async function fetchLiveFeeds() {
     );
   }
 
-  // 2. UK Parliament Committee Publications / Reports (/api/Publications)
-  const pubsUrl = "https://committees-api.parliament.uk/api/Publications?take=50";
+  // 2. UK Parliament Committee Publications / Reports (/api/Publications take=100)
+  const pubsUrl = "https://committees-api.parliament.uk/api/Publications?take=100";
   try {
     const pubRes = await fetch(pubsUrl, {
       headers: {
@@ -211,12 +230,8 @@ async function fetchLiveFeeds() {
     if (pubRes.ok) {
       const pubData = await pubRes.json();
       const pubs = Array.isArray(pubData?.items) ? pubData.items : [];
-      const pubSample = pubs
-        .slice(0, 5)
-        .map((p) => `${getCommitteeNames(p)} :: ${p?.description || p?.title || ""}`)
-        .join(" | ");
       console.log(
-        `[syncer] parliament publications rawCount=${pubs.length} sample=${pubSample}`
+        `[syncer] parliament publications rawCount=${pubs.length}`
       );
 
       for (const pub of pubs) {
@@ -232,15 +247,6 @@ async function fetchLiveFeeds() {
 
         if (!pubTitle) continue;
         if (!matchesEnergy(`${commName} ${pubTitle} ${businessTitle}`)) {
-          continue;
-        }
-
-        // Skip oral/written evidence transcripts if focusing on reports/papers
-        const typeLower = pubType.toLowerCase();
-        if (
-          typeLower.includes("oral evidence") ||
-          typeLower.includes("written evidence")
-        ) {
           continue;
         }
 
@@ -274,7 +280,7 @@ async function fetchLiveFeeds() {
     );
   }
 
-  // 3. DESNZ GOV.UK Atom Feed (Tightened to strict policy papers)
+  // 3. DESNZ GOV.UK Atom Feed (up to 60 entries)
   try {
     const desnzUrl =
       "https://www.gov.uk/government/organisations/department-for-energy-security-and-net-zero.atom";
@@ -293,7 +299,7 @@ async function fetchLiveFeeds() {
       const allEntries = Array.from(
         xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)
       );
-      const entries = allEntries.slice(0, 40);
+      const entries = allEntries.slice(0, 60);
 
       let energyPassed = 0;
       let policyPaperPassed = 0;

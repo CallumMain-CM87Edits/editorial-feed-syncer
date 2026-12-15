@@ -90,9 +90,20 @@ async function fetchLiveFeeds() {
           "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
         },
       });
+      console.log("[syncer] parliament endpoint status", {
+        url: apiUrl,
+        ok: res.ok,
+        status: res.status,
+      });
       if (!res.ok) continue;
       const data = await res.json();
       const list = Array.isArray(data?.items) ? data.items : [];
+      console.log("[syncer] parliament raw items count", {
+        url: apiUrl,
+        rawCount: list.length,
+        sampleTitles: list.slice(0, 5).map((ev) => ev?.title || ""),
+      });
+
       for (const ev of list) {
         const commName = ev?.committee?.name || "UK Parliament Committee";
         const title = ev?.title
@@ -124,27 +135,39 @@ async function fetchLiveFeeds() {
           location: ev.location || "Westminster, London",
         });
       }
-    } catch {
-      // Continue
+    } catch (err) {
+      console.error("[syncer] parliament fetch error", {
+        url: apiUrl,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
   try {
-    const desnzRes = await fetch(
-      "https://www.gov.uk/government/organisations/department-for-energy-security-and-net-zero.atom",
-      {
-        headers: {
-          Accept: "application/atom+xml, application/xml, text/xml, */*",
-          "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-        },
-      }
-    );
+    const desnzUrl =
+      "https://www.gov.uk/government/organisations/department-for-energy-security-and-net-zero.atom";
+    const desnzRes = await fetch(desnzUrl, {
+      headers: {
+        Accept: "application/atom+xml, application/xml, text/xml, */*",
+        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
+      },
+    });
+    console.log("[syncer] desnz atom status", {
+      ok: desnzRes.ok,
+      status: desnzRes.status,
+    });
     if (desnzRes.ok) {
       const xml = await desnzRes.text();
-      const entries = Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)).slice(
-        0,
-        35
-      );
+      const allEntries = Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g));
+      const entries = allEntries.slice(0, 35);
+      console.log("[syncer] desnz raw entries count", {
+        totalEntries: allEntries.length,
+        slicedEntries: entries.length,
+      });
+
+      let energyPassed = 0;
+      let policyPaperPassed = 0;
+
       for (let i = 0; i < entries.length; i++) {
         const block = entries[i][1] || "";
         const title = decodeXml(block.match(/<title>([\s\S]*?)<\/title>/)?.[1]);
@@ -159,8 +182,11 @@ async function fetchLiveFeeds() {
           block.match(/<updated>([\s\S]*?)<\/updated>/)?.[1]
         );
 
-        if (!title || !matchesEnergy(`${title} ${summary}`)) continue;
+        if (!title) continue;
+        if (!matchesEnergy(`${title} ${summary}`)) continue;
+        energyPassed += 1;
         if (!isPolicyPaper(title, summary, link)) continue;
+        policyPaperPassed += 1;
 
         const dt = updatedRaw ? new Date(updatedRaw) : new Date();
         const publishedIso = (Number.isNaN(dt.getTime()) ? new Date() : dt)
@@ -182,10 +208,22 @@ async function fetchLiveFeeds() {
           docType: "Policy paper",
         });
       }
+
+      console.log("[syncer] desnz filter breakdown", {
+        energyPassed,
+        policyPaperPassed,
+      });
     }
-  } catch {
-    // Continue
+  } catch (err) {
+    console.error("[syncer] desnz fetch error", {
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
+
+  console.log("[syncer] totals before D1 upsert", {
+    radarFetched: radarItems.length,
+    reportsFetched: reportItems.length,
+  });
 
   return { radarItems, reportItems };
 }
@@ -193,6 +231,7 @@ async function fetchLiveFeeds() {
 async function syncFeedsToD1(env) {
   const { radarItems, reportItems } = await fetchLiveFeeds();
   if (!env?.DB) {
+    console.log("[syncer] DB binding missing");
     return {
       d1Connected: false,
       radarFetched: radarItems.length,
@@ -303,6 +342,11 @@ async function syncFeedsToD1(env) {
     ),
   ]);
 
+  console.log("[syncer] sync finished", {
+    radarSaved: radarStmts.length,
+    reportsSaved: reportStmts.length,
+  });
+
   return {
     d1Connected: true,
     radarFetched: radarItems.length,
@@ -314,6 +358,10 @@ async function syncFeedsToD1(env) {
 
 export default {
   async scheduled(controller, env, ctx) {
+    console.log("[syncer] cron triggered", {
+      cron: controller.cron,
+      scheduledTime: new Date(controller.scheduledTime).toISOString(),
+    });
     ctx.waitUntil(syncFeedsToD1(env));
   },
 

@@ -16,9 +16,18 @@ const BLOCKED_REPORT_DOC_TYPES = new Set([
   "transcript",
 ]);
 
-// Core energy, North Sea, grid, wind, hydrogen/CCUS, nuclear, and GB Energy terms
-const CORE_ENERGY_KEYWORDS = [
+// Generic procedural/session phrases that should NEVER count on their own as an energy/beat match
+const GENERIC_NON_BEAT_KEYWORDS = new Set([
+  "oral evidence",
+  "evidence session",
+  "committee session",
+  "private discussion",
+  "private meeting",
   "energy",
+]);
+
+// Specific energy, North Sea, grid, wind, hydrogen/CCUS, nuclear, and GB Energy terms
+const CORE_ENERGY_KEYWORDS = [
   "gb energy",
   "great british energy",
   "grid",
@@ -38,8 +47,6 @@ const CORE_ENERGY_KEYWORDS = [
   "nuclear",
   "interconnector",
   "interconnectors",
-  "heat network",
-  "heat networks",
   "ofgem",
   "neso",
   "nsta",
@@ -63,13 +70,11 @@ const CORE_ENERGY_KEYWORDS = [
   "electricity",
   "renewable",
   "renewables",
-  "oral evidence",
-  "evidence session",
   "clean power",
   "energy independence",
 ];
 
-// Primary UK Parliament committees whose work is core to Energy Voice
+// Primary UK Parliament committees (must still match a substantive energy/beat keyword)
 const PRIMARY_ENERGY_COMMITTEES = [
   "energy security and net zero",
   "environmental audit",
@@ -77,7 +82,7 @@ const PRIMARY_ENERGY_COMMITTEES = [
   "environment and climate change",
 ];
 
-// Secondary committees where items are only kept if they explicitly match energy terms
+// Secondary committees where items are only kept if they explicitly match substantive energy terms
 const SECONDARY_ENERGY_COMMITTEES = [
   "scottish affairs",
   "welsh affairs",
@@ -85,6 +90,22 @@ const SECONDARY_ENERGY_COMMITTEES = [
   "transport",
   "treasury",
   "business and trade",
+];
+
+// Explicit non-energy / off-beat / historical-spillover topics crossed off in review
+const EXCLUDED_TOPIC_PATTERNS = [
+  "primodos",
+  "protocol/windsor framework",
+  "windsor framework",
+  "northern ireland protocol",
+  "trade in a turbulent world",
+  "trade instruments",
+  "financial conduct authority",
+  "gulf of mexico",
+  "deepwater drilling",
+  "low-energy computing",
+  "low energy computing",
+  "health and social care",
 ];
 
 // Noise / non-energy items that should be excluded unless energy-specific
@@ -201,6 +222,10 @@ function getMatchedKeywords(text) {
   return matched;
 }
 
+function getSubstantiveKeywords(matchedKeywords) {
+  return (matchedKeywords || []).filter((kw) => !GENERIC_NON_BEAT_KEYWORDS.has(kw));
+}
+
 function hasPrimaryCommittee(committeeName) {
   const c = (committeeName || "").toLowerCase();
   return PRIMARY_ENERGY_COMMITTEES.some((pc) => c.includes(pc));
@@ -209,6 +234,23 @@ function hasPrimaryCommittee(committeeName) {
 function hasSecondaryCommittee(committeeName) {
   const c = (committeeName || "").toLowerCase();
   return SECONDARY_ENERGY_COMMITTEES.some((sc) => c.includes(sc));
+}
+
+function isExcludedTopic(text) {
+  const hay = (text || "").toLowerCase();
+  return EXCLUDED_TOPIC_PATTERNS.some((pat) => hay.includes(pat));
+}
+
+function isFmqOrPmq(text) {
+  const hay = (text || "").toLowerCase();
+  return (
+    hay.includes("first minister's questions") ||
+    hay.includes("first ministers questions") ||
+    hay.includes("prime minister's questions") ||
+    hay.includes("prime ministers questions") ||
+    /\bfmq\b/i.test(hay) ||
+    /\bpmq\b/i.test(hay)
+  );
 }
 
 function detectCorrespondenceFlag(title, summary, docType, link) {
@@ -259,31 +301,10 @@ function detectExcludedNoiseFlag(title, summary, docType, link) {
   return EXCLUDED_NOISE_PATTERNS.some((p) => combined.includes(p));
 }
 
-function evaluateRelevance(committeeName, combinedText, matchedKeywords) {
-  const primary = hasPrimaryCommittee(committeeName);
-  const secondary = hasSecondaryCommittee(committeeName);
-  const hasKw = matchedKeywords.length > 0;
-
-  if (primary) {
-    return {
-      isRelevant: true,
-      reason: hasKw ? "primary-committee+keywords" : "primary-committee",
-    };
-  }
-  if (secondary) {
-    return {
-      isRelevant: hasKw,
-      reason: hasKw ? "secondary-committee+keywords" : "secondary-no-energy-kw",
-    };
-  }
-  return {
-    isRelevant: hasKw,
-    reason: hasKw ? "other-committee+keywords" : "no-energy-match",
-  };
-}
-
-function classifyCategory(text) {
+function classifyBeatCategory(text) {
   const hay = (text || "").toLowerCase();
+  if (isExcludedTopic(hay)) return null;
+
   if (hay.includes("nuclear") || hay.includes("smr") || hay.includes("sizewell")) {
     return "Nuclear";
   }
@@ -305,9 +326,7 @@ function classifyCategory(text) {
     hay.includes("ccus") ||
     hay.includes("acorn") ||
     hay.includes("grangemouth") ||
-    hay.includes("project willow") ||
-    hay.includes("heat network") ||
-    hay.includes("heat networks")
+    hay.includes("project willow")
   ) {
     return "Hydrogen & CCUS";
   }
@@ -337,11 +356,82 @@ function classifyCategory(text) {
   ) {
     return "Grid & Power";
   }
-  return "Policy & Regulation";
+  if (
+    hay.includes("gb energy") ||
+    hay.includes("great british energy") ||
+    hay.includes("desnz") ||
+    hay.includes("net zero") ||
+    hay.includes("decarbonisation") ||
+    hay.includes("decarbonization") ||
+    hay.includes("clean power") ||
+    hay.includes("energy independence") ||
+    isFmqOrPmq(hay)
+  ) {
+    return "Policy & Regulation";
+  }
+  return null;
+}
+
+function evaluateStrictRelevance(committeeName, combinedText, matchedKeywords) {
+  const hay = `${committeeName || ""} ${combinedText || ""}`.toLowerCase();
+  if (isExcludedTopic(hay)) {
+    return { isRelevant: false, reason: "excluded-topic", beatCategory: null };
+  }
+
+  // Always allow FMQ and PMQ sessions
+  if (isFmqOrPmq(hay)) {
+    return {
+      isRelevant: true,
+      reason: "fmq-pmq-always-included",
+      beatCategory: classifyBeatCategory(combinedText) || "Policy & Regulation",
+    };
+  }
+
+  if (EXCLUDED_NOISE_PATTERNS.some((p) => hay.includes(p))) {
+    if (!hay.includes("policy paper")) {
+      return { isRelevant: false, reason: "excluded-noise", beatCategory: null };
+    }
+  }
+
+  const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
+  const beatCategory = classifyBeatCategory(combinedText);
+
+  if (substantiveKeywords.length === 0 || !beatCategory) {
+    return {
+      isRelevant: false,
+      reason: "no-substantive-keyword-or-beat",
+      beatCategory: null,
+    };
+  }
+
+  if (hasPrimaryCommittee(committeeName)) {
+    return {
+      isRelevant: true,
+      reason: "primary-committee+substantive-match",
+      beatCategory,
+    };
+  }
+
+  if (hasSecondaryCommittee(committeeName)) {
+    return {
+      isRelevant: true,
+      reason: "secondary-committee+substantive-match",
+      beatCategory,
+    };
+  }
+
+  return {
+    isRelevant: true,
+    reason: "substantive-keyword-match",
+    beatCategory,
+  };
 }
 
 function inferEventType(ev, activitySummary, businessSummary) {
   const hay = `${ev?.title || ""} ${activitySummary || ""} ${businessSummary || ""}`.toLowerCase();
+  if (isFmqOrPmq(hay)) {
+    return hay.includes("prime minister") || /\bpmq\b/i.test(hay) ? "PMQ" : "FMQ";
+  }
   if (hay.includes("oral evidence")) return "Oral evidence";
   if (hay.includes("formal meeting")) return "Formal meeting";
   if (hay.includes("inquiry") || businessSummary) return "Committee inquiry";
@@ -350,6 +440,9 @@ function inferEventType(ev, activitySummary, businessSummary) {
 }
 
 function isAllowedReportDocType(docType, title, summary, link) {
+  if (isExcludedTopic(`${title || ""} ${summary || ""}`)) {
+    return false;
+  }
   if (detectExcludedNoiseFlag(title, summary, docType, link)) {
     return false;
   }
@@ -371,9 +464,19 @@ function isAllowedReportDocType(docType, title, summary, link) {
   );
 }
 
+function normalizeTopicKey(text) {
+  return (text || "")
+    .toLowerCase()
+    .replace(/\((?:no\.?\s*\d+|amendment|scotland|order|bill|regulations)\)/gi, " ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function extractScotParlEnergyItems(html, pageCfg, fallbackDateIso) {
   const items = [];
-  const seen = new Set();
+  const seenExact = new Set();
+  const seenNormalized = new Set();
 
   const candidates = [
     ...Array.from(html.matchAll(/<h[234][^>]*>([\s\S]*?)<\/h[234]>/gi)),
@@ -387,19 +490,34 @@ function extractScotParlEnergyItems(html, pageCfg, fallbackDateIso) {
     if (/cookie|privacy|javascript|skip to|menu|search/i.test(clean)) continue;
 
     const matchedKeywords = getMatchedKeywords(clean);
-    if (matchedKeywords.length === 0) continue;
+    const rel = evaluateStrictRelevance(pageCfg.label, clean, matchedKeywords);
+    if (!rel.isRelevant || !rel.beatCategory) continue;
 
-    const key = `${fallbackDateIso}::${clean.toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const exactKey = `${fallbackDateIso}::${clean.toLowerCase()}`;
+    const normTopic = normalizeTopicKey(clean);
+    const normKey = `${fallbackDateIso}::${normTopic}`;
+    if (seenExact.has(exactKey) || (normTopic && seenNormalized.has(normKey))) {
+      continue;
+    }
+    seenExact.add(exactKey);
+    if (normTopic) seenNormalized.add(normKey);
+
+    const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
+    const kwList = isFmqOrPmq(clean)
+      ? [...substantiveKeywords, "FMQ/PMQ"]
+      : substantiveKeywords;
+    const slug = (normTopic || clean.toLowerCase())
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 48);
 
     items.push({
-      id: `scot-scrape-${fallbackDateIso}-${items.length}`,
+      id: `scot-${fallbackDateIso}-${slug || items.length}`,
       title: `${pageCfg.label}: ${clean}`,
       source: "Scottish Parliament",
       region: "Scotland",
       parliament: "SCOT_PARL",
-      category: classifyCategory(clean),
+      category: rel.beatCategory,
       dateIso: fallbackDateIso,
       timeLabel: "09:30 GMT",
       summary: `${clean} (${pageCfg.label})`,
@@ -407,17 +525,89 @@ function extractScotParlEnergyItems(html, pageCfg, fallbackDateIso) {
       liveStreamUrl: "https://www.scottishparliament.tv/",
       committeeOrBody: pageCfg.label,
       location: "Edinburgh, Scottish Parliament",
-      eventType: "ScotParl schedule item",
+      eventType: isFmqOrPmq(clean) ? "FMQ" : "ScotParl schedule item",
       isRelevant: 1,
-      matchedKeywords: matchedKeywords.join(", "),
+      matchedKeywords: kwList.join(", "),
     });
   }
 
   return items;
 }
 
+// Ensure FMQ (weekly on Thursdays in Scottish Parliament) and PMQ (weekly on Wednesdays in UK Parliament)
+// are always present in radarItems even if not currently listed on the scraped/API page.
+function ensureStandingFmqAndPmq(radarItems, todayIso) {
+  const baseDate = new Date(`${todayIso}T00:00:00Z`);
+  const safeBase = Number.isNaN(baseDate.getTime()) ? new Date() : baseDate;
+
+  // Next or current Thursday (UTC day 4) for FMQ
+  const fmqDate = new Date(safeBase);
+  const diffToThu = (4 - fmqDate.getUTCDay() + 7) % 7;
+  fmqDate.setUTCDate(fmqDate.getUTCDate() + diffToThu);
+  const fmqIso = fmqDate.toISOString().slice(0, 10);
+
+  // Next or current Wednesday (UTC day 3) for PMQ
+  const pmqDate = new Date(safeBase);
+  const diffToWed = (3 - pmqDate.getUTCDay() + 7) % 7;
+  pmqDate.setUTCDate(pmqDate.getUTCDate() + diffToWed);
+  const pmqIso = pmqDate.toISOString().slice(0, 10);
+
+  const hasFmq = radarItems.some(
+    (item) => item.parliament === "SCOT_PARL" && isFmqOrPmq(item.title)
+  );
+  const hasPmq = radarItems.some(
+    (item) => item.parliament === "UK_PARL" && isFmqOrPmq(item.title)
+  );
+
+  const additions = [];
+
+  if (!hasFmq) {
+    additions.push({
+      id: `scot-fmq-${fmqIso}`,
+      title: "Scottish Parliament Chamber — First Minister's Questions (FMQ)",
+      source: "Scottish Parliament",
+      region: "Scotland",
+      parliament: "SCOT_PARL",
+      category: "Policy & Regulation",
+      dateIso: fmqIso,
+      timeLabel: "12:00 GMT",
+      summary: "Weekly First Minister's Questions in the Scottish Parliament chamber.",
+      url: "https://www.parliament.scot/chamber-and-committees/whats-on-and-watch-live/whats-on",
+      liveStreamUrl: "https://www.scottishparliament.tv/",
+      committeeOrBody: "Scottish Parliament Chamber",
+      location: "Edinburgh, Scottish Parliament",
+      eventType: "FMQ",
+      isRelevant: 1,
+      matchedKeywords: "FMQ",
+    });
+  }
+
+  if (!hasPmq) {
+    additions.push({
+      id: `uk-pmq-${pmqIso}`,
+      title: "UK Parliament Chamber — Prime Minister's Questions (PMQ)",
+      source: "UK Parliament",
+      region: "UK",
+      parliament: "UK_PARL",
+      category: "Policy & Regulation",
+      dateIso: pmqIso,
+      timeLabel: "12:00 GMT",
+      summary: "Weekly Prime Minister's Questions in the House of Commons.",
+      url: "https://www.parliament.uk/business/news/",
+      liveStreamUrl: "https://www.parliamentlive.tv/Commons",
+      committeeOrBody: "House of Commons Chamber",
+      location: "Palace of Westminster, London",
+      eventType: "PMQ",
+      isRelevant: 1,
+      matchedKeywords: "PMQ",
+    });
+  }
+
+  return [...radarItems, ...additions];
+}
+
 async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
-  const radarItems = [];
+  let radarItems = [];
   const reportItems = [];
   const todayIso = new Date().toISOString().slice(0, 10);
 
@@ -434,22 +624,26 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v8] uk events status=${res.status} ok=${res.ok}`);
+    console.log(`[syncer-v13] uk events status=${res.status} ok=${res.ok}`);
 
     if (res.ok) {
       const data = await res.json();
       const list = Array.isArray(data?.items) ? data.items : [];
-      console.log(`[syncer-v8] uk events rawCount=${list.length}`);
+      console.log(`[syncer-v13] uk events rawCount=${list.length}`);
 
       for (const ev of list) {
         if (!ev?.startDate) continue;
         const commName = getCommitteeNames(ev) || "UK Parliament Committee";
         const richText = collectEventRichText(ev, commName);
         const matchedKeywords = getMatchedKeywords(richText);
-        const rel = evaluateRelevance(commName, richText, matchedKeywords);
+        const rel = evaluateStrictRelevance(commName, richText, matchedKeywords);
 
-        if (!rel.isRelevant) continue;
+        if (!rel.isRelevant || !rel.beatCategory) continue;
 
+        const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
+        const kwList = isFmqOrPmq(richText)
+          ? [...substantiveKeywords, "FMQ/PMQ"]
+          : substantiveKeywords;
         const activitySummary = Array.isArray(ev?.activities)
           ? ev.activities
               .map((a) => a?.title || a?.name || a?.description || "")
@@ -479,16 +673,13 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           ? `${String(ev.startDate).slice(11, 16)} GMT`
           : "00:00 GMT";
 
-        const kwLabel =
-          matchedKeywords.length > 0 ? matchedKeywords.join(", ") : rel.reason;
-
         radarItems.push({
           id: `uk-ev-${ev.id ?? `${dateIso}-${radarItems.length}`}`,
           title: fullTitle,
           source: "UK Parliament",
           region: "UK",
           parliament: "UK_PARL",
-          category: classifyCategory(richText),
+          category: rel.beatCategory,
           dateIso,
           timeLabel,
           summary:
@@ -507,13 +698,13 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           location: locationText || "Westminster, London",
           eventType: inferEventType(ev, activitySummary, businessSummary),
           isRelevant: 1,
-          matchedKeywords: kwLabel,
+          matchedKeywords: kwList.join(", "),
         });
       }
     }
   } catch (err) {
     console.error(
-      `[syncer-v8] uk events error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v13] uk events error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -527,7 +718,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v8] uk business status=${bizRes.status} ok=${bizRes.ok}`);
+    console.log(`[syncer-v13] uk business status=${bizRes.status} ok=${bizRes.ok}`);
 
     if (bizRes.ok) {
       const bizData = await bizRes.json();
@@ -539,13 +730,12 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         if (!bizTitle) continue;
 
         const matchedKeywords = getMatchedKeywords(combined);
-        const rel = evaluateRelevance(commName, combined, matchedKeywords);
-        if (!rel.isRelevant) continue;
+        const rel = evaluateStrictRelevance(commName, combined, matchedKeywords);
+        if (!rel.isRelevant || !rel.beatCategory) continue;
 
+        const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
         const rawDate = biz?.startDate || biz?.openSubmissionDate || todayIso;
         const dateIso = String(rawDate).slice(0, 10);
-        const kwLabel =
-          matchedKeywords.length > 0 ? matchedKeywords.join(", ") : rel.reason;
 
         radarItems.push({
           id: `uk-biz-${biz.id ?? `${dateIso}-${radarItems.length}`}`,
@@ -553,7 +743,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           source: "UK Parliament",
           region: "UK",
           parliament: "UK_PARL",
-          category: classifyCategory(combined),
+          category: rel.beatCategory,
           dateIso,
           timeLabel: "Committee Inquiry",
           summary: `Active committee business/inquiry: ${bizTitle}.`,
@@ -565,13 +755,13 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           location: "Westminster, London",
           eventType: "Committee inquiry",
           isRelevant: 1,
-          matchedKeywords: kwLabel,
+          matchedKeywords: substantiveKeywords.join(", "),
         });
       }
     }
   } catch (err) {
     console.error(
-      `[syncer-v8] uk business error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v13] uk business error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -584,12 +774,12 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v8] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
+    console.log(`[syncer-v13] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
 
     if (pubRes.ok) {
       const pubData = await pubRes.json();
       const pubs = Array.isArray(pubData?.items) ? pubData.items : [];
-      console.log(`[syncer-v8] uk pubs rawCount=${pubs.length}`);
+      console.log(`[syncer-v13] uk pubs rawCount=${pubs.length}`);
 
       for (const pub of pubs) {
         const commName = getCommitteeNames(pub) || "UK Parliament Committee";
@@ -624,23 +814,23 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           pubUrl
         );
         const matchedKeywords = getMatchedKeywords(combined);
-        const rel = evaluateRelevance(commName, combined, matchedKeywords);
+        const rel = evaluateStrictRelevance(commName, combined, matchedKeywords);
 
         if (
           !isAllowedReportDocType(pubType, pubTitle, summaryText, pubUrl) ||
-          !rel.isRelevant
+          !rel.isRelevant ||
+          !rel.beatCategory
         ) {
           continue;
         }
 
+        const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
         const rawDate =
           pub?.publicationStartDate ||
           pub?.publishedDate ||
           pub?.createdDate ||
           todayIso;
         const publishedIso = String(rawDate).slice(0, 10);
-        const kwLabel =
-          matchedKeywords.length > 0 ? matchedKeywords.join(", ") : rel.reason;
 
         reportItems.push({
           id: `uk-pub-${pub.id ?? `${publishedIso}-${reportItems.length}`}`,
@@ -648,7 +838,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           source: "UK Parliament Committee",
           region: "UK",
           parliament: "UK_PARL",
-          category: classifyCategory(combined),
+          category: rel.beatCategory,
           publishedIso,
           summary: summaryText,
           url: pubUrl,
@@ -656,13 +846,13 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           committeeOrBody: commName,
           isCorrespondence: isCorr ? 1 : 0,
           isExcludedNoise: isNoise ? 1 : 0,
-          matchedKeywords: kwLabel,
+          matchedKeywords: substantiveKeywords.join(", "),
         });
       }
     }
   } catch (err) {
     console.error(
-      `[syncer-v8] uk pubs error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v13] uk pubs error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -676,7 +866,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v8] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
+    console.log(`[syncer-v13] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
 
     if (desnzRes.ok) {
       const xml = await desnzRes.text();
@@ -703,6 +893,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         if (!title) continue;
         const combined = `${title} ${summary}`;
         const matchedKeywords = getMatchedKeywords(combined);
+        const rel = evaluateStrictRelevance("DESNZ", combined, matchedKeywords);
         const isCorr = detectCorrespondenceFlag(
           title,
           summary,
@@ -716,13 +907,12 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           link
         );
 
-        if (matchedKeywords.length === 0) continue;
-        if (
-          !isAllowedReportDocType("Policy paper", title, summary, link)
-        ) {
+        if (!rel.isRelevant || !rel.beatCategory) continue;
+        if (!isAllowedReportDocType("Policy paper", title, summary, link)) {
           continue;
         }
 
+        const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
         const dt = updatedRaw ? new Date(updatedRaw) : new Date();
         const publishedIso = (Number.isNaN(dt.getTime()) ? new Date() : dt)
           .toISOString()
@@ -737,7 +927,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           source: "DESNZ (Policy Paper)",
           region: "UK",
           parliament: "UK_PARL",
-          category: classifyCategory(combined),
+          category: rel.beatCategory,
           publishedIso,
           summary: summary || "DESNZ policy paper.",
           url: finalUrl,
@@ -745,13 +935,13 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           committeeOrBody: "DESNZ",
           isCorrespondence: isCorr ? 1 : 0,
           isExcludedNoise: isNoise ? 1 : 0,
-          matchedKeywords: matchedKeywords.join(", "),
+          matchedKeywords: substantiveKeywords.join(", "),
         });
       }
     }
   } catch (err) {
     console.error(
-      `[syncer-v8] desnz error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v13] desnz error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -766,7 +956,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           },
         });
         console.log(
-          `[syncer-v8] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
+          `[syncer-v13] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
         );
         if (r.ok) {
           const html = await r.text();
@@ -775,16 +965,22 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         }
       } catch (err) {
         console.error(
-          `[syncer-v8] scotparl error=${err instanceof Error ? err.message : String(err)}`
+          `[syncer-v13] scotparl error=${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
   }
 
-  // Deduplicate radar items by normalized URL + title
+  // Always include FMQ and PMQ
+  radarItems = ensureStandingFmqAndPmq(radarItems, todayIso);
+
+  // Deduplicate radar items by normalized date + topic + parliament
   const seenRadar = new Set();
   const dedupedRadar = radarItems.filter((item) => {
-    const k = `${String(item.url || "").toLowerCase().replace(/\/+$/, "")}::${String(item.title || "").toLowerCase()}`;
+    const normTitle = normalizeTopicKey(
+      String(item.title || "").replace(/^[^:—]+(?:—|:)\s*/, "")
+    );
+    const k = `${item.parliament || ""}::${item.dateIso || ""}::${normTitle || String(item.title || "").toLowerCase()}`;
     if (seenRadar.has(k)) return false;
     seenRadar.add(k);
     return true;
@@ -898,7 +1094,7 @@ async function syncFeedsToD1(env, options = {}) {
   if (!env?.DB) {
     return {
       d1Connected: false,
-      mode: "columns-populated-refined",
+      mode: "v13-fmq-pmq-always-included",
       scotParlScrapeRan: runScotScrape,
       radarFetched: radarItems.length,
       radarInsertedNew: 0,
@@ -945,12 +1141,12 @@ async function syncFeedsToD1(env, options = {}) {
   await env.DB.batch(stmts);
 
   console.log(
-    `[syncer-v8] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
+    `[syncer-v13] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
   );
 
   return {
     d1Connected: true,
-    mode: "columns-populated-refined",
+    mode: "v13-fmq-pmq-always-included",
     scotParlScrapeRan: runScotScrape,
     radarFetched: radarItems.length,
     radarInsertedNew,
@@ -964,7 +1160,7 @@ export default {
     const utcHour = new Date(controller.scheduledTime).getUTCHours();
     const isTwoAmScrapeWindow = utcHour === 2;
     console.log(
-      `[syncer-v8] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
+      `[syncer-v13] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
     );
     ctx.waitUntil(syncFeedsToD1(env, { forceScotScrape: isTwoAmScrapeWindow }));
   },

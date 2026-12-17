@@ -106,6 +106,17 @@ const EXCLUDED_TOPIC_PATTERNS = [
   "low-energy computing",
   "low energy computing",
   "health and social care",
+  "policing",
+  "chief constable",
+  "constable",
+  "police",
+];
+
+// ScotParl procedural / evidence-stage suffixes to filter out
+const SCOT_PARL_EXCLUDED_SUFFIXES = [
+  "approach",
+  "review of evidence",
+  "evidence",
 ];
 
 // Noise / non-energy items that should be excluded unless energy-specific
@@ -239,6 +250,22 @@ function hasSecondaryCommittee(committeeName) {
 function isExcludedTopic(text) {
   const hay = (text || "").toLowerCase();
   return EXCLUDED_TOPIC_PATTERNS.some((pat) => hay.includes(pat));
+}
+
+function isExcludedScotParlItem(cleanText) {
+  const hay = (cleanText || "").toLowerCase().trim();
+  if (isExcludedTopic(hay)) return true;
+
+  // Filter out trailing/dash-separated procedural stages like "— approach", "— evidence", "— review of evidence"
+  const tailMatch = hay.match(/(?:—|-|–|:)\s*([a-z\s]+?)\s*$/);
+  if (tailMatch) {
+    const tail = tailMatch[1].trim();
+    if (SCOT_PARL_EXCLUDED_SUFFIXES.includes(tail)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function isFmqOrPmq(text) {
@@ -488,6 +515,7 @@ function extractScotParlEnergyItems(html, pageCfg, fallbackDateIso) {
     const clean = decodeHtmlText(m[1] || "");
     if (!clean || clean.length < 8 || clean.length > 220) continue;
     if (/cookie|privacy|javascript|skip to|menu|search/i.test(clean)) continue;
+    if (isExcludedScotParlItem(clean)) continue;
 
     const matchedKeywords = getMatchedKeywords(clean);
     const rel = evaluateStrictRelevance(pageCfg.label, clean, matchedKeywords);
@@ -624,12 +652,12 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v13] uk events status=${res.status} ok=${res.ok}`);
+    console.log(`[syncer-v14] uk events status=${res.status} ok=${res.ok}`);
 
     if (res.ok) {
       const data = await res.json();
       const list = Array.isArray(data?.items) ? data.items : [];
-      console.log(`[syncer-v13] uk events rawCount=${list.length}`);
+      console.log(`[syncer-v14] uk events rawCount=${list.length}`);
 
       for (const ev of list) {
         if (!ev?.startDate) continue;
@@ -704,7 +732,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
     }
   } catch (err) {
     console.error(
-      `[syncer-v13] uk events error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v14] uk events error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -718,7 +746,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v13] uk business status=${bizRes.status} ok=${bizRes.ok}`);
+    console.log(`[syncer-v14] uk business status=${bizRes.status} ok=${bizRes.ok}`);
 
     if (bizRes.ok) {
       const bizData = await bizRes.json();
@@ -761,7 +789,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
     }
   } catch (err) {
     console.error(
-      `[syncer-v13] uk business error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v14] uk business error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -774,12 +802,12 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v13] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
+    console.log(`[syncer-v14] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
 
     if (pubRes.ok) {
       const pubData = await pubRes.json();
       const pubs = Array.isArray(pubData?.items) ? pubData.items : [];
-      console.log(`[syncer-v13] uk pubs rawCount=${pubs.length}`);
+      console.log(`[syncer-v14] uk pubs rawCount=${pubs.length}`);
 
       for (const pub of pubs) {
         const commName = getCommitteeNames(pub) || "UK Parliament Committee";
@@ -852,7 +880,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
     }
   } catch (err) {
     console.error(
-      `[syncer-v13] uk pubs error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v14] uk pubs error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -866,7 +894,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v13] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
+    console.log(`[syncer-v14] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
 
     if (desnzRes.ok) {
       const xml = await desnzRes.text();
@@ -941,7 +969,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
     }
   } catch (err) {
     console.error(
-      `[syncer-v13] desnz error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v14] desnz error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -956,7 +984,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
           },
         });
         console.log(
-          `[syncer-v13] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
+          `[syncer-v14] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
         );
         if (r.ok) {
           const html = await r.text();
@@ -965,7 +993,7 @@ async function fetchRefinedFeeds({ includeScotParl = false } = {}) {
         }
       } catch (err) {
         console.error(
-          `[syncer-v13] scotparl error=${err instanceof Error ? err.message : String(err)}`
+          `[syncer-v14] scotparl error=${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
@@ -1094,7 +1122,7 @@ async function syncFeedsToD1(env, options = {}) {
   if (!env?.DB) {
     return {
       d1Connected: false,
-      mode: "v13-fmq-pmq-always-included",
+      mode: "v14-scotparl-policing-and-evidence-stages",
       scotParlScrapeRan: runScotScrape,
       radarFetched: radarItems.length,
       radarInsertedNew: 0,
@@ -1141,12 +1169,12 @@ async function syncFeedsToD1(env, options = {}) {
   await env.DB.batch(stmts);
 
   console.log(
-    `[syncer-v13] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
+    `[syncer-v14] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
   );
 
   return {
     d1Connected: true,
-    mode: "v13-fmq-pmq-always-included",
+    mode: "v14-scotparl-policing-and-evidence-stages",
     scotParlScrapeRan: runScotScrape,
     radarFetched: radarItems.length,
     radarInsertedNew,
@@ -1160,7 +1188,7 @@ export default {
     const utcHour = new Date(controller.scheduledTime).getUTCHours();
     const isTwoAmScrapeWindow = utcHour === 2;
     console.log(
-      `[syncer-v13] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
+      `[syncer-v14] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
     );
     ctx.waitUntil(syncFeedsToD1(env, { forceScotScrape: isTwoAmScrapeWindow }));
   },

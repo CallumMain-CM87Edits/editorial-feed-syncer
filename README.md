@@ -1,8 +1,8 @@
-# Editorial Feed Syncer (v24)
+# Editorial Feed Syncer (v1)
 
 Standalone Cloudflare Worker (`editorial-feed-syncer`) syncing UK Parliament, DESNZ, OPRED, Scottish Parliament, and Energy Voice (`ev_articles`) into shared D1 (`DB`).
 
-## What Changed in v24
+## What Changed in v1
 - **Real Energy Voice categories:** Maps `yoast_head_json.articleSection` (skipping generic `All News`) and detects `Podcast` episodes instead of collapsing them into `Policy & Regulation`.
 - **Author storage:** Persists `author_name` on `ev_articles` and refreshes `category`, `thumbnail_url`, and `author_name` on `ON CONFLICT(url)`.
 - **URL hardening:** Validates external article and thumbnail URLs before binding to D1.

@@ -265,12 +265,12 @@ async function fetchOpredFilingsForReports({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v20] opred search status=${sRes.status} ok=${sRes.ok}`);
+    console.log(`[syncer-v21] opred search status=${sRes.status} ok=${sRes.ok}`);
 
     if (sRes.ok) {
       const sData = await sRes.json();
       const results = Array.isArray(sData?.results) ? sData.results : [];
-      console.log(`[syncer-v20] opred search rawResults=${results.length}`);
+      console.log(`[syncer-v21] opred search rawResults=${results.length}`);
       for (const r of results) {
         const rawLink = String(r?.link || "").replace(/^\/+/, "");
         if (!rawLink.startsWith("government/publications/")) continue;
@@ -290,7 +290,7 @@ async function fetchOpredFilingsForReports({
     }
   } catch (err) {
     console.error(
-      `[syncer-v20] opred search error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v21] opred search error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -304,7 +304,7 @@ async function fetchOpredFilingsForReports({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v20] opred atom status=${aRes.status} ok=${aRes.ok}`);
+    console.log(`[syncer-v21] opred atom status=${aRes.status} ok=${aRes.ok}`);
     if (aRes.ok) {
       const xml = await aRes.text();
       const entries = Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)).slice(0, 30);
@@ -338,7 +338,7 @@ async function fetchOpredFilingsForReports({
     }
   } catch (err) {
     console.error(
-      `[syncer-v20] opred atom error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v21] opred atom error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -353,7 +353,7 @@ async function fetchOpredFilingsForReports({
         },
       });
       console.log(
-        `[syncer-v20] opred content slug=${slug} status=${cRes.status} ok=${cRes.ok}`
+        `[syncer-v21] opred content slug=${slug} status=${cRes.status} ok=${cRes.ok}`
       );
       if (!cRes.ok) continue;
 
@@ -368,7 +368,7 @@ async function fetchOpredFilingsForReports({
 
       const attachments = extractPdfAttachmentsFromContentApi(cJson);
       console.log(
-        `[syncer-v20] opred slug=${slug} pdfCount=${attachments.length} updated=${updatedIso}`
+        `[syncer-v21] opred slug=${slug} pdfCount=${attachments.length} updated=${updatedIso}`
       );
 
       // Prioritize newest/most recent PDFs alongside primary attachments
@@ -411,7 +411,7 @@ async function fetchOpredFilingsForReports({
       }
     } catch (err) {
       console.error(
-        `[syncer-v20] opred content error slug=${slug} err=${
+        `[syncer-v21] opred content error slug=${slug} err=${
           err instanceof Error ? err.message : String(err)
         }`
       );
@@ -966,12 +966,12 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v20] uk events status=${res.status} ok=${res.ok}`);
+    console.log(`[syncer-v21] uk events status=${res.status} ok=${res.ok}`);
 
     if (res.ok) {
       const data = await res.json();
       const list = Array.isArray(data?.items) ? data.items : [];
-      console.log(`[syncer-v20] uk events rawCount=${list.length}`);
+      console.log(`[syncer-v21] uk events rawCount=${list.length}`);
 
       for (const ev of list) {
         if (!ev?.startDate) continue;
@@ -1046,7 +1046,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v20] uk events error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v21] uk events error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1060,7 +1060,7 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v20] uk business status=${bizRes.status} ok=${bizRes.ok}`);
+    console.log(`[syncer-v21] uk business status=${bizRes.status} ok=${bizRes.ok}`);
 
     if (bizRes.ok) {
       const bizData = await bizRes.json();
@@ -1103,7 +1103,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v20] uk business error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v21] uk business error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1117,12 +1117,12 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v20] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
+    console.log(`[syncer-v21] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
 
     if (pubRes.ok) {
       const pubData = await pubRes.json();
       const pubs = Array.isArray(pubData?.items) ? pubData.items : [];
-      console.log(`[syncer-v20] uk pubs rawCount=${pubs.length}`);
+      console.log(`[syncer-v21] uk pubs rawCount=${pubs.length}`);
 
       for (const pub of pubs) {
         const commName = getCommitteeNames(pub) || "UK Parliament Committee";
@@ -1196,7 +1196,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v20] uk pubs error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v21] uk pubs error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1211,7 +1211,7 @@ async function fetchRefinedFeeds({
     reportItems.push(...opredItems);
   } catch (err) {
     console.error(
-      `[syncer-v20] opred fetch error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v21] opred fetch error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1225,7 +1225,7 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v20] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
+    console.log(`[syncer-v21] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
 
     if (desnzRes.ok) {
       const xml = await desnzRes.text();
@@ -1301,7 +1301,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v20] desnz error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v21] desnz error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1316,7 +1316,7 @@ async function fetchRefinedFeeds({
           },
         });
         console.log(
-          `[syncer-v20] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
+          `[syncer-v21] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
         );
         if (r.ok) {
           const html = await r.text();
@@ -1325,7 +1325,7 @@ async function fetchRefinedFeeds({
         }
       } catch (err) {
         console.error(
-          `[syncer-v20] scotparl error=${err instanceof Error ? err.message : String(err)}`
+          `[syncer-v21] scotparl error=${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
@@ -1442,6 +1442,167 @@ async function insertNewOnlyPolicyReports(db, reports, limit = 120) {
   return insertedCount;
 }
 
+
+// --- Energy Voice WP REST (/wp-json/wp/v2/posts) -> D1 ev_articles (no pruning, includes thumbnails) ---
+
+function extractThumbnailFromWpPost(post) {
+  if (!post || typeof post !== "object") return null;
+  if (typeof post.featured_image_url === "string" && post.featured_image_url.trim()) {
+    return post.featured_image_url.trim();
+  }
+  const ogImages = post?.yoast_head_json?.og_image;
+  if (Array.isArray(ogImages) && ogImages.length > 0 && typeof ogImages[0]?.url === "string") {
+    return ogImages[0].url.trim();
+  }
+  return null;
+}
+
+function mapWpArticleSectionToBeat(post) {
+  const sections = Array.isArray(post?.yoast_head_json?.articleSection)
+    ? post.yoast_head_json.articleSection.join(" ")
+    : "";
+  const title = decodeHtmlText(post?.title?.rendered || "");
+  const excerpt = decodeHtmlText(post?.excerpt?.rendered || "");
+  const url = String(post?.link || post?.url || "");
+  return classifyBeatCategory(`${sections} ${title} ${excerpt} ${url}`) || "Policy & Regulation";
+}
+
+async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null } = {}) {
+  const safePage = Math.max(1, Number.parseInt(String(page), 10) || 1);
+  const safePerPage = Math.min(100, Math.max(1, Number.parseInt(String(perPage), 10) || 40));
+  const params = new URLSearchParams({
+    page: String(safePage),
+    per_page: String(safePerPage),
+    _fields: "id,date,link,url,title,excerpt,author_name,featured_image_url,yoast_head_json",
+  });
+  if (afterIso && /^\d{4}-\d{2}-\d{2}/.test(String(afterIso))) {
+    const isoArg = String(afterIso).includes("T") ? String(afterIso) : `${afterIso}T00:00:00Z`;
+    params.set("after", isoArg);
+  }
+
+  const endpoint = `https://www.energyvoice.com/wp-json/wp/v2/posts?${params.toString()}`;
+  const res = await fetch(endpoint, {
+    headers: {
+      Accept: "application/json",
+      "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
+    },
+  });
+
+  if (!res.ok) {
+    throw new Error(`WP REST status=${res.status}`);
+  }
+
+  const totalPagesHeader = res.headers.get("X-WP-TotalPages");
+  const totalPages = totalPagesHeader ? Number.parseInt(totalPagesHeader, 10) || null : null;
+  const payload = await res.json();
+  const posts = Array.isArray(payload) ? payload : [];
+
+  const articles = [];
+  let oldestDate = null;
+
+  for (const post of posts) {
+    const url = String(post?.link || post?.url || "").trim();
+    const title = decodeHtmlText(post?.title?.rendered || "");
+    if (!url || !title) continue;
+
+    const rawDate = String(post?.date || post?.yoast_head_json?.article_published_time || "");
+    const publishedIso = rawDate.slice(0, 10) || new Date().toISOString().slice(0, 10);
+    if (!oldestDate || publishedIso < oldestDate) {
+      oldestDate = publishedIso;
+    }
+
+    const excerpt = decodeHtmlText(post?.excerpt?.rendered || "").slice(0, 400);
+    const authorName = decodeHtmlText(post?.author_name || post?.yoast_head_json?.author || "");
+    const thumbnailUrl = extractThumbnailFromWpPost(post);
+    const category = mapWpArticleSectionToBeat(post);
+
+    articles.push({
+      url,
+      wpId: Number.isFinite(Number(post?.id)) ? Number(post.id) : null,
+      title,
+      publishedIso,
+      excerpt,
+      authorName: authorName || null,
+      category,
+      thumbnailUrl,
+      source: "Energy Voice",
+    });
+  }
+
+  return { page: safePage, perPage: safePerPage, totalPages, oldestDate, articles };
+}
+
+async function upsertEvArticlesToD1(db, articles) {
+  let insertedCount = 0;
+  for (const art of articles) {
+    const res = await db
+      .prepare(
+        `INSERT INTO ev_articles (
+          url, wp_id, title, published_iso, excerpt,
+          author_name, category, thumbnail_url, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(url) DO UPDATE SET
+          thumbnail_url = COALESCE(excluded.thumbnail_url, ev_articles.thumbnail_url),
+          author_name = COALESCE(excluded.author_name, ev_articles.author_name),
+          updated_at = datetime('now')`
+      )
+      .bind(
+        art.url,
+        art.wpId,
+        art.title,
+        art.publishedIso,
+        art.excerpt || "",
+        art.authorName,
+        art.category || "Policy & Regulation",
+        art.thumbnailUrl,
+        art.source || "Energy Voice"
+      )
+      .run();
+
+    if (res?.meta?.changes && res.meta.changes > 0) {
+      insertedCount += 1;
+    }
+  }
+  return insertedCount;
+}
+
+async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterIso = null } = {}) {
+  const batch = await fetchEnergyVoiceWpPosts({ page, perPage, afterIso });
+  if (!env?.DB) {
+    return {
+      d1Connected: false,
+      page: batch.page,
+      perPage: batch.perPage,
+      totalPages: batch.totalPages,
+      oldestDate: batch.oldestDate,
+      fetched: batch.articles.length,
+      insertedOrUpdated: 0,
+    };
+  }
+
+  const insertedOrUpdated = await upsertEvArticlesToD1(env.DB, batch.articles);
+  await env.DB.prepare(
+    `INSERT INTO feed_sync_state (feed_key, last_synced_at, item_count, status)
+     VALUES ('ev_articles', datetime('now'), ?, ?)
+     ON CONFLICT(feed_key) DO UPDATE SET
+       last_synced_at = datetime('now'),
+       item_count = excluded.item_count,
+       status = excluded.status`
+  )
+    .bind(insertedOrUpdated, batch.articles.length > 0 ? "ok" : "empty")
+    .run();
+
+  return {
+    d1Connected: true,
+    page: batch.page,
+    perPage: batch.perPage,
+    totalPages: batch.totalPages,
+    oldestDate: batch.oldestDate,
+    fetched: batch.articles.length,
+    insertedOrUpdated,
+  };
+}
+
 async function syncFeedsToD1(env, options = {}) {
   const backfillMode = Boolean(options.backfillDec1);
   const effectiveFromDate = backfillMode
@@ -1459,7 +1620,7 @@ async function syncFeedsToD1(env, options = {}) {
   if (!env?.DB) {
     return {
       d1Connected: false,
-      mode: "v20-opred-no-public-notices",
+      mode: "v21-ev-wp-rest-thumbnails",
       backfillDec1: backfillMode,
       fromDate: effectiveFromDate,
       scotParlScrapeRan: runScotScrape,
@@ -1518,12 +1679,26 @@ async function syncFeedsToD1(env, options = {}) {
   await env.DB.batch(stmts);
 
   console.log(
-    `[syncer-v20] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
+    `[syncer-v21] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
   );
+
+  let evArticlesSync = { fetched: 0, insertedOrUpdated: 0 };
+  try {
+    evArticlesSync = await syncEnergyVoiceArticlesToD1(env, {
+      page: 1,
+      perPage: backfillMode ? 60 : 30,
+      afterIso: backfillMode ? "2024-12-21" : null,
+    });
+  } catch (err) {
+    console.error(
+      `[syncer-v21] ev_articles sync error=${err instanceof Error ? err.message : String(err)}`
+    );
+  }
 
   return {
     d1Connected: true,
-    mode: "v20-opred-no-public-notices",
+    mode: "v21-ev-wp-rest-thumbnails",
+    evArticles: evArticlesSync,
     backfillDec1: backfillMode,
     fromDate: effectiveFromDate,
     scotParlScrapeRan: runScotScrape,
@@ -1540,7 +1715,7 @@ export default {
     const utcHour = new Date(controller.scheduledTime).getUTCHours();
     const isTwoAmScrapeWindow = utcHour === 2;
     console.log(
-      `[syncer-v20] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
+      `[syncer-v21] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
     );
     ctx.waitUntil(syncFeedsToD1(env, { forceScotScrape: isTwoAmScrapeWindow }));
   },
@@ -1559,6 +1734,16 @@ export default {
         backfillDec1,
         fromDate,
       });
+      return new Response(JSON.stringify(result, null, 2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.pathname === "/backfill-ev") {
+      const page = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
+      const perPage = Number.parseInt(url.searchParams.get("perPage") || "40", 10) || 40;
+      const afterIso = url.searchParams.get("after") || "2024-12-21";
+      const result = await syncEnergyVoiceArticlesToD1(env, { page, perPage, afterIso });
       return new Response(JSON.stringify(result, null, 2), {
         status: 200,
         headers: { "Content-Type": "application/json" },

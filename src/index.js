@@ -1820,3 +1820,40 @@ export default {
     }
   },
 };
+
+
+// v30 bounded regulator & devolved GOV.UK search helper (noise-filtered)
+export async function fetchExpandedRegulatorReports(timeoutMs = 5000) {
+  const orgs = [
+    "office-of-gas-and-electricity-markets",
+    "north-sea-transition-authority",
+    "the-crown-estate",
+    "welsh-government",
+  ];
+  const params = new URLSearchParams({
+    count: "20",
+    order: "-public_timestamp",
+    fields: "title,link,description,public_timestamp,format",
+  });
+  for (const slug of orgs) params.append("filter_any_organisations", slug);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://www.gov.uk/api/search.json?${params.toString()}`, {
+      signal: controller.signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const rows = Array.isArray(data?.results) ? data.results : [];
+    return rows.filter((r) => {
+      const hay = `${r?.title || ""} ${r?.description || ""}`.toLowerCase();
+      if (/correspondence|public notice|transcript|privacy notice/i.test(hay)) return false;
+      return /energy|grid|wind|hydrogen|ccs|ccus|oil|gas|nuclear|ofgem|nsta|neso|crown/i.test(hay);
+    });
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}

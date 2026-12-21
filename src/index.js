@@ -265,12 +265,12 @@ async function fetchOpredFilingsForReports({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v21] opred search status=${sRes.status} ok=${sRes.ok}`);
+    console.log(`[syncer-v22] opred search status=${sRes.status} ok=${sRes.ok}`);
 
     if (sRes.ok) {
       const sData = await sRes.json();
       const results = Array.isArray(sData?.results) ? sData.results : [];
-      console.log(`[syncer-v21] opred search rawResults=${results.length}`);
+      console.log(`[syncer-v22] opred search rawResults=${results.length}`);
       for (const r of results) {
         const rawLink = String(r?.link || "").replace(/^\/+/, "");
         if (!rawLink.startsWith("government/publications/")) continue;
@@ -290,7 +290,7 @@ async function fetchOpredFilingsForReports({
     }
   } catch (err) {
     console.error(
-      `[syncer-v21] opred search error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v22] opred search error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -304,7 +304,7 @@ async function fetchOpredFilingsForReports({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v21] opred atom status=${aRes.status} ok=${aRes.ok}`);
+    console.log(`[syncer-v22] opred atom status=${aRes.status} ok=${aRes.ok}`);
     if (aRes.ok) {
       const xml = await aRes.text();
       const entries = Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)).slice(0, 30);
@@ -338,7 +338,7 @@ async function fetchOpredFilingsForReports({
     }
   } catch (err) {
     console.error(
-      `[syncer-v21] opred atom error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v22] opred atom error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -353,7 +353,7 @@ async function fetchOpredFilingsForReports({
         },
       });
       console.log(
-        `[syncer-v21] opred content slug=${slug} status=${cRes.status} ok=${cRes.ok}`
+        `[syncer-v22] opred content slug=${slug} status=${cRes.status} ok=${cRes.ok}`
       );
       if (!cRes.ok) continue;
 
@@ -368,7 +368,7 @@ async function fetchOpredFilingsForReports({
 
       const attachments = extractPdfAttachmentsFromContentApi(cJson);
       console.log(
-        `[syncer-v21] opred slug=${slug} pdfCount=${attachments.length} updated=${updatedIso}`
+        `[syncer-v22] opred slug=${slug} pdfCount=${attachments.length} updated=${updatedIso}`
       );
 
       // Prioritize newest/most recent PDFs alongside primary attachments
@@ -411,7 +411,7 @@ async function fetchOpredFilingsForReports({
       }
     } catch (err) {
       console.error(
-        `[syncer-v21] opred content error slug=${slug} err=${
+        `[syncer-v22] opred content error slug=${slug} err=${
           err instanceof Error ? err.message : String(err)
         }`
       );
@@ -966,12 +966,12 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v21] uk events status=${res.status} ok=${res.ok}`);
+    console.log(`[syncer-v22] uk events status=${res.status} ok=${res.ok}`);
 
     if (res.ok) {
       const data = await res.json();
       const list = Array.isArray(data?.items) ? data.items : [];
-      console.log(`[syncer-v21] uk events rawCount=${list.length}`);
+      console.log(`[syncer-v22] uk events rawCount=${list.length}`);
 
       for (const ev of list) {
         if (!ev?.startDate) continue;
@@ -1046,7 +1046,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v21] uk events error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v22] uk events error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1060,7 +1060,7 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v21] uk business status=${bizRes.status} ok=${bizRes.ok}`);
+    console.log(`[syncer-v22] uk business status=${bizRes.status} ok=${bizRes.ok}`);
 
     if (bizRes.ok) {
       const bizData = await bizRes.json();
@@ -1103,7 +1103,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v21] uk business error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v22] uk business error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1117,12 +1117,12 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v21] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
+    console.log(`[syncer-v22] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
 
     if (pubRes.ok) {
       const pubData = await pubRes.json();
       const pubs = Array.isArray(pubData?.items) ? pubData.items : [];
-      console.log(`[syncer-v21] uk pubs rawCount=${pubs.length}`);
+      console.log(`[syncer-v22] uk pubs rawCount=${pubs.length}`);
 
       for (const pub of pubs) {
         const commName = getCommitteeNames(pub) || "UK Parliament Committee";
@@ -1196,7 +1196,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v21] uk pubs error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v22] uk pubs error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1211,7 +1211,7 @@ async function fetchRefinedFeeds({
     reportItems.push(...opredItems);
   } catch (err) {
     console.error(
-      `[syncer-v21] opred fetch error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v22] opred fetch error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1225,7 +1225,7 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v21] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
+    console.log(`[syncer-v22] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
 
     if (desnzRes.ok) {
       const xml = await desnzRes.text();
@@ -1301,7 +1301,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v21] desnz error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v22] desnz error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1316,7 +1316,7 @@ async function fetchRefinedFeeds({
           },
         });
         console.log(
-          `[syncer-v21] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
+          `[syncer-v22] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
         );
         if (r.ok) {
           const html = await r.text();
@@ -1325,7 +1325,7 @@ async function fetchRefinedFeeds({
         }
       } catch (err) {
         console.error(
-          `[syncer-v21] scotparl error=${err instanceof Error ? err.message : String(err)}`
+          `[syncer-v22] scotparl error=${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
@@ -1580,7 +1580,23 @@ async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterI
     };
   }
 
-  const insertedOrUpdated = await upsertEvArticlesToD1(env.DB, batch.articles);
+  let insertedOrUpdated = 0;
+  try {
+    insertedOrUpdated = await upsertEvArticlesToD1(env.DB, batch.articles);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[syncer-v22] ev_articles upsert error=${msg}`);
+    return {
+      d1Connected: true,
+      page: batch.page,
+      perPage: batch.perPage,
+      totalPages: batch.totalPages,
+      oldestDate: batch.oldestDate,
+      fetched: batch.articles.length,
+      insertedOrUpdated: 0,
+      error: msg,
+    };
+  }
   await env.DB.prepare(
     `INSERT INTO feed_sync_state (feed_key, last_synced_at, item_count, status)
      VALUES ('ev_articles', datetime('now'), ?, ?)
@@ -1620,7 +1636,7 @@ async function syncFeedsToD1(env, options = {}) {
   if (!env?.DB) {
     return {
       d1Connected: false,
-      mode: "v21-ev-wp-rest-thumbnails",
+      mode: "v22-ev-wp-rest-safe",
       backfillDec1: backfillMode,
       fromDate: effectiveFromDate,
       scotParlScrapeRan: runScotScrape,
@@ -1679,7 +1695,7 @@ async function syncFeedsToD1(env, options = {}) {
   await env.DB.batch(stmts);
 
   console.log(
-    `[syncer-v21] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
+    `[syncer-v22] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
   );
 
   let evArticlesSync = { fetched: 0, insertedOrUpdated: 0 };
@@ -1691,13 +1707,13 @@ async function syncFeedsToD1(env, options = {}) {
     });
   } catch (err) {
     console.error(
-      `[syncer-v21] ev_articles sync error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v22] ev_articles sync error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
   return {
     d1Connected: true,
-    mode: "v21-ev-wp-rest-thumbnails",
+    mode: "v22-ev-wp-rest-safe",
     evArticles: evArticlesSync,
     backfillDec1: backfillMode,
     fromDate: effectiveFromDate,
@@ -1715,40 +1731,55 @@ export default {
     const utcHour = new Date(controller.scheduledTime).getUTCHours();
     const isTwoAmScrapeWindow = utcHour === 2;
     console.log(
-      `[syncer-v21] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
+      `[syncer-v22] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
     );
-    ctx.waitUntil(syncFeedsToD1(env, { forceScotScrape: isTwoAmScrapeWindow }));
+    ctx.waitUntil(
+      syncFeedsToD1(env, { forceScotScrape: isTwoAmScrapeWindow }).catch((err) => {
+        console.error(
+          `[syncer-v22] cron error=${err instanceof Error ? err.message : String(err)}`
+        );
+      })
+    );
   },
 
   async fetch(request, env) {
-    const url = new URL(request.url);
-    if (url.pathname === "/sync" || url.pathname === "/backfill-dec1") {
-      const forceScotScrape = url.searchParams.get("forceScotScrape") === "1";
-      const backfillDec1 =
-        url.pathname === "/backfill-dec1" ||
-        url.searchParams.get("backfillDec1") === "1" ||
-        url.searchParams.get("fromDate") === "2026-12-01";
-      const fromDate = url.searchParams.get("fromDate") || DEFAULT_BACKFILL_FROM_DATE;
-      const result = await syncFeedsToD1(env, {
-        forceScotScrape,
-        backfillDec1,
-        fromDate,
-      });
-      return new Response(JSON.stringify(result, null, 2), {
-        status: 200,
+    try {
+      const url = new URL(request.url);
+      if (url.pathname === "/sync" || url.pathname === "/backfill-dec1") {
+        const forceScotScrape = url.searchParams.get("forceScotScrape") === "1";
+        const backfillDec1 =
+          url.pathname === "/backfill-dec1" ||
+          url.searchParams.get("backfillDec1") === "1" ||
+          url.searchParams.get("fromDate") === "2026-12-01";
+        const fromDate = url.searchParams.get("fromDate") || DEFAULT_BACKFILL_FROM_DATE;
+        const result = await syncFeedsToD1(env, {
+          forceScotScrape,
+          backfillDec1,
+          fromDate,
+        });
+        return new Response(JSON.stringify(result, null, 2), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/backfill-ev") {
+        const page = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
+        const perPage = Number.parseInt(url.searchParams.get("perPage") || "40", 10) || 40;
+        const afterIso = url.searchParams.get("after") || "2024-12-21";
+        const result = await syncEnergyVoiceArticlesToD1(env, { page, perPage, afterIso });
+        return new Response(JSON.stringify(result, null, 2), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return env.ASSETS ? env.ASSETS.fetch(request) : new Response("OK");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[syncer-v22] fetch unhandled error=${msg}`);
+      return new Response(JSON.stringify({ ok: false, error: msg }, null, 2), {
+        status: 500,
         headers: { "Content-Type": "application/json" },
       });
     }
-    if (url.pathname === "/backfill-ev") {
-      const page = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
-      const perPage = Number.parseInt(url.searchParams.get("perPage") || "40", 10) || 40;
-      const afterIso = url.searchParams.get("after") || "2024-12-21";
-      const result = await syncEnergyVoiceArticlesToD1(env, { page, perPage, afterIso });
-      return new Response(JSON.stringify(result, null, 2), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-    return env.ASSETS ? env.ASSETS.fetch(request) : new Response("OK");
   },
 };

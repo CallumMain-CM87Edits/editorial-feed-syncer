@@ -3,6 +3,8 @@ const ALLOWED_REPORT_DOC_TYPES = new Set([
   "report",
   "special report",
   "government response",
+  "bill",
+  "safety notice",
 ]);
 
 const BLOCKED_REPORT_DOC_TYPES = new Set([
@@ -16,7 +18,6 @@ const BLOCKED_REPORT_DOC_TYPES = new Set([
   "transcript",
 ]);
 
-// Generic procedural/session phrases that should NEVER count on their own as an energy/beat match
 const GENERIC_NON_BEAT_KEYWORDS = new Set([
   "oral evidence",
   "evidence session",
@@ -26,7 +27,6 @@ const GENERIC_NON_BEAT_KEYWORDS = new Set([
   "energy",
 ]);
 
-// Specific energy, North Sea, grid, wind, hydrogen/CCUS, nuclear, and GB Energy terms
 const CORE_ENERGY_KEYWORDS = [
   "gb energy",
   "great british energy",
@@ -74,7 +74,6 @@ const CORE_ENERGY_KEYWORDS = [
   "energy independence",
 ];
 
-// Primary UK Parliament committees (must still match a substantive energy/beat keyword)
 const PRIMARY_ENERGY_COMMITTEES = [
   "energy security and net zero",
   "environmental audit",
@@ -82,7 +81,6 @@ const PRIMARY_ENERGY_COMMITTEES = [
   "environment and climate change",
 ];
 
-// Secondary committees where items are only kept if they explicitly match substantive energy terms
 const SECONDARY_ENERGY_COMMITTEES = [
   "scottish affairs",
   "welsh affairs",
@@ -92,7 +90,6 @@ const SECONDARY_ENERGY_COMMITTEES = [
   "business and trade",
 ];
 
-// Explicit non-energy / off-beat / historical-spillover topics crossed off in review
 const EXCLUDED_TOPIC_PATTERNS = [
   "primodos",
   "protocol/windsor framework",
@@ -107,19 +104,62 @@ const EXCLUDED_TOPIC_PATTERNS = [
   "low energy computing",
   "health and social care",
   "policing",
+  "police scotland",
+  "scottish police",
+  "scottish police authority",
   "chief constable",
   "constable",
   "police",
 ];
 
-// ScotParl procedural / evidence-stage suffixes to filter out
+const CONSUMER_DOMESTIC_EXCLUDE_PATTERNS = [
+  "heat pump",
+  "heat pumps",
+  "boiler",
+  "boilers",
+  "price cap",
+  "energy bill",
+  "energy bills",
+  "household",
+  "households",
+  "consumer",
+  "consumers",
+  "smart meter",
+  "smart meters",
+  "fuel poverty",
+  "warm home",
+  "tariff",
+  "tariffs",
+  "domestic",
+];
+
+const STRICT_INDUSTRIAL_BILL_TERMS = [
+  "offshore wind",
+  "north sea",
+  "ukcs",
+  "decommissioning",
+  "carbon capture",
+  "ccs",
+  "ccus",
+  "hydrogen",
+  "interconnector",
+  "nuclear",
+  "smr",
+  "energy profits levy",
+  "epl",
+  "nsta",
+  "ofgem",
+  "neso",
+  "gb energy",
+  "great british energy",
+];
+
 const SCOT_PARL_EXCLUDED_SUFFIXES = [
   "approach",
   "review of evidence",
   "evidence",
 ];
 
-// Noise / non-energy items that should be excluded unless energy-specific
 const EXCLUDED_NOISE_PATTERNS = [
   "correspondence",
   "letter from",
@@ -143,7 +183,6 @@ const EXCLUDED_NOISE_PATTERNS = [
   "public notices",
 ];
 
-// Pinned & discoverable GOV.UK OPRED publication slugs for EIA notices, decommissioning, and CCS filings
 const PINNED_OPRED_SLUGS = [
   "government/publications/cambo-field-development",
 ];
@@ -176,251 +215,6 @@ const OPRED_EXCLUDE_PATTERNS = [
   "guidance on completing",
 ];
 
-function extractPdfAttachmentsFromContentApi(contentJson) {
-  const attachments = [];
-  const seen = new Set();
-
-  const walk = (node) => {
-    if (!node) return;
-    if (typeof node === "string") {
-      if (
-        node.includes("assets.publishing.service.gov.uk") &&
-        node.toLowerCase().includes(".pdf")
-      ) {
-        const cleanUrl = node.trim();
-        if (!seen.has(cleanUrl)) {
-          seen.add(cleanUrl);
-          attachments.push({ url: cleanUrl, title: "" });
-        }
-      }
-      return;
-    }
-    if (Array.isArray(node)) {
-      for (const entry of node) walk(entry);
-      return;
-    }
-    if (typeof node === "object") {
-      const candidateUrl =
-        typeof node.url === "string"
-          ? node.url
-          : typeof node.href === "string"
-            ? node.href
-            : "";
-      if (
-        candidateUrl &&
-        candidateUrl.includes("assets.publishing.service.gov.uk") &&
-        candidateUrl.toLowerCase().includes(".pdf")
-      ) {
-        const cleanUrl = candidateUrl.trim();
-        if (!seen.has(cleanUrl)) {
-          seen.add(cleanUrl);
-          attachments.push({
-            url: cleanUrl,
-            title: decodeHtmlText(node.title || node.label || ""),
-          });
-        }
-      }
-      for (const val of Object.values(node)) {
-        walk(val);
-      }
-    }
-  };
-
-  walk(contentJson?.details);
-  return attachments;
-}
-
-function isRelevantOpredPublication(title, description) {
-  const hay = `${title || ""} ${description || ""}`.toLowerCase();
-  if (OPRED_EXCLUDE_PATTERNS.some((p) => hay.includes(p))) return false;
-  if (isExcludedTopic(hay)) return false;
-  return OPRED_INCLUDE_PATTERNS.some((p) => hay.includes(p));
-}
-
-async function fetchOpredFilingsForReports({
-  backfillMode = false,
-  fromDate = DEFAULT_BACKFILL_FROM_DATE,
-} = {}) {
-  const items = [];
-  const slugMeta = new Map();
-  const minDate = backfillMode ? fromDate : null;
-
-  for (const slug of PINNED_OPRED_SLUGS) {
-    slugMeta.set(slug, {
-      slug,
-      title: "Cambo Field Development",
-      description: "OPRED offshore EIA / consent publication",
-      publicTimestamp: new Date().toISOString().slice(0, 10),
-      pinned: true,
-    });
-  }
-
-  // 1. Discover recent OPRED publications via GOV.UK Search API
-  try {
-    const searchUrl =
-      "https://www.gov.uk/api/search.json?filter_organisations=offshore-petroleum-regulator-for-environment-and-decommissioning&order=-public_timestamp&count=30&fields=title,link,description,public_timestamp";
-    const sRes = await fetch(searchUrl, {
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-      },
-    });
-    console.log(`[syncer-v24] opred search status=${sRes.status} ok=${sRes.ok}`);
-
-    if (sRes.ok) {
-      const sData = await sRes.json();
-      const results = Array.isArray(sData?.results) ? sData.results : [];
-      console.log(`[syncer-v24] opred search rawResults=${results.length}`);
-      for (const r of results) {
-        const rawLink = String(r?.link || "").replace(/^\/+/, "");
-        if (!rawLink.startsWith("government/publications/")) continue;
-        const title = decodeHtmlText(r?.title || "");
-        const description = decodeHtmlText(r?.description || "");
-        if (!isRelevantOpredPublication(title, description)) continue;
-        if (!slugMeta.has(rawLink)) {
-          slugMeta.set(rawLink, {
-            slug: rawLink,
-            title: title || rawLink,
-            description,
-            publicTimestamp: String(r?.public_timestamp || "").slice(0, 10),
-            pinned: false,
-          });
-        }
-      }
-    }
-  } catch (err) {
-    console.error(
-      `[syncer-v24] opred search error=${err instanceof Error ? err.message : String(err)}`
-    );
-  }
-
-  // 2. Fallback discovery via OPRED GOV.UK Atom feed
-  try {
-    const opredAtomUrl =
-      "https://www.gov.uk/government/organisations/offshore-petroleum-regulator-for-environment-and-decommissioning.atom";
-    const aRes = await fetch(opredAtomUrl, {
-      headers: {
-        Accept: "application/atom+xml, application/xml, text/xml, */*",
-        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-      },
-    });
-    console.log(`[syncer-v24] opred atom status=${aRes.status} ok=${aRes.ok}`);
-    if (aRes.ok) {
-      const xml = await aRes.text();
-      const entries = Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)).slice(0, 30);
-      for (const entryMatch of entries) {
-        const block = entryMatch[1] || "";
-        const title = decodeHtmlText(block.match(/<title>([\s\S]*?)<\/title>/)?.[1]);
-        const summary = decodeHtmlText(
-          block.match(/<summary>([\s\S]*?)<\/summary>/)?.[1] ||
-            block.match(/<content>([\s\S]*?)<\/content>/)?.[1]
-        );
-        const link = decodeHtmlText(
-          block.match(/<link[^>]*href=["']([^"']+)["']/)?.[1]
-        );
-        const updatedRaw = decodeHtmlText(
-          block.match(/<updated>([\s\S]*?)<\/updated>/)?.[1]
-        );
-        const slugMatch = link.match(/gov\.uk\/(government\/publications\/[^?#]+)/i);
-        if (!slugMatch) continue;
-        const slug = slugMatch[1].replace(/\/+$/, "");
-        if (!isRelevantOpredPublication(title, summary)) continue;
-        if (!slugMeta.has(slug)) {
-          slugMeta.set(slug, {
-            slug,
-            title: title || slug,
-            description: summary,
-            publicTimestamp: String(updatedRaw || "").slice(0, 10),
-            pinned: false,
-          });
-        }
-      }
-    }
-  } catch (err) {
-    console.error(
-      `[syncer-v24] opred atom error=${err instanceof Error ? err.message : String(err)}`
-    );
-  }
-
-  // 3. Resolve PDF attachments via GOV.UK Content API
-  for (const [slug, meta] of Array.from(slugMeta.entries()).slice(0, 15)) {
-    try {
-      const contentUrl = `https://www.gov.uk/api/content/${slug}`;
-      const cRes = await fetch(contentUrl, {
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-        },
-      });
-      console.log(
-        `[syncer-v24] opred content slug=${slug} status=${cRes.status} ok=${cRes.ok}`
-      );
-      if (!cRes.ok) continue;
-
-      const cJson = await cRes.json();
-      const pageTitle = decodeHtmlText(cJson?.title || meta.title);
-      const pageUrl = `https://www.gov.uk/${slug}`;
-      const updatedIso = String(
-        cJson?.public_updated_at || meta.publicTimestamp || new Date().toISOString()
-      ).slice(0, 10);
-
-      if (minDate && !meta.pinned && updatedIso < minDate) continue;
-
-      const attachments = extractPdfAttachmentsFromContentApi(cJson);
-      console.log(
-        `[syncer-v24] opred slug=${slug} pdfCount=${attachments.length} updated=${updatedIso}`
-      );
-
-      // Prioritize newest/most recent PDFs alongside primary attachments
-      const chosenAttachments =
-        attachments.length > 6
-          ? [...attachments.slice(0, 2), ...attachments.slice(-4)]
-          : attachments;
-
-      for (let idx = 0; idx < chosenAttachments.length; idx++) {
-        const att = chosenAttachments[idx];
-        const fileName = decodeURIComponent(
-          att.url.split("/").pop() || "OPRED Filing PDF"
-        ).replace(/_/g, " ");
-        const docLabel = att.title || fileName;
-        const combined = `${pageTitle} ${docLabel} ${meta.description}`;
-        if (isExcludedTopic(combined) || /\bpublic\s+notices?\b/i.test(combined)) continue;
-
-        const matchedKeywords = getMatchedKeywords(combined);
-        const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
-        const beatCategory = classifyBeatCategory(combined) || "Oil & Gas";
-
-        items.push({
-          id: `opred-${slug.replace(/[^a-z0-9]+/gi, "-")}-${idx}`,
-          title: `OPRED: ${pageTitle} — ${docLabel}`,
-          source: "OPRED (GOV.UK)",
-          region: "UK",
-          parliament: "UK_PARL",
-          category: beatCategory,
-          publishedIso: updatedIso,
-          summary: `Regulatory filing PDF attached to ${pageUrl}${
-            meta.description ? ` — ${meta.description}` : ""
-          }.`,
-          url: att.url,
-          docType: "EIA Notice",
-          committeeOrBody: "OPRED",
-          isCorrespondence: 0,
-          isExcludedNoise: 0,
-          matchedKeywords: substantiveKeywords.join(", "),
-        });
-      }
-    } catch (err) {
-      console.error(
-        `[syncer-v24] opred content error slug=${slug} err=${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
-    }
-  }
-
-  return items;
-}
-
 const SCOT_PARL_PAGES = [
   {
     url: "https://www.parliament.scot/chamber-and-committees/whats-on-and-watch-live/whats-on",
@@ -434,6 +228,8 @@ const SCOT_PARL_PAGES = [
   },
 ];
 
+const DEFAULT_BACKFILL_FROM_DATE = "2026-12-01";
+
 function decodeHtmlText(raw) {
   return (raw || "")
     .replace(/<!\[CDATA\[|\]\]>/g, "")
@@ -445,6 +241,36 @@ function decodeHtmlText(raw) {
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isExcludedPoliceOrConsumerText(text) {
+  const hay = String(text || "").toLowerCase();
+  if (
+    /\bpolice\s+scotland\b|\bscottish\s+police\b|\bscottish\s+police\s+authority\b/i.test(
+      hay
+    )
+  ) {
+    return true;
+  }
+  return CONSUMER_DOMESTIC_EXCLUDE_PATTERNS.some((p) => hay.includes(p));
+}
+
+function isExcludedTopic(text) {
+  const hay = String(text || "").toLowerCase();
+  return (
+    EXCLUDED_TOPIC_PATTERNS.some((pat) => hay.includes(pat)) ||
+    isExcludedPoliceOrConsumerText(hay)
+  );
+}
+
+function isStrictIndustrialBill(title, summary = "") {
+  const hay = `${title || ""} ${summary || ""}`.toLowerCase();
+  if (isExcludedTopic(hay)) return false;
+  return STRICT_INDUSTRIAL_BILL_TERMS.some((term) => hay.includes(term));
 }
 
 function getCommitteeNames(item) {
@@ -502,10 +328,6 @@ function collectEventRichText(ev, commName) {
   return decodeHtmlText(parts.join(" "));
 }
 
-function escapeRegex(str) {
-  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function matchesKeywordBoundary(hay, kw) {
   const k = String(kw || "").toLowerCase().trim();
   if (!k) return false;
@@ -543,16 +365,10 @@ function hasSecondaryCommittee(committeeName) {
   return SECONDARY_ENERGY_COMMITTEES.some((sc) => c.includes(sc));
 }
 
-function isExcludedTopic(text) {
-  const hay = (text || "").toLowerCase();
-  return EXCLUDED_TOPIC_PATTERNS.some((pat) => hay.includes(pat));
-}
-
 function isExcludedScotParlItem(cleanText) {
   const hay = (cleanText || "").toLowerCase().trim();
   if (isExcludedTopic(hay)) return true;
 
-  // Filter out trailing/dash-separated procedural stages like "— approach", "— evidence", "— review of evidence"
   const tailMatch = hay.match(/(?:—|-|–|:)\s*([a-z\s]+?)\s*$/);
   if (tailMatch) {
     const tail = tailMatch[1].trim();
@@ -560,7 +376,6 @@ function isExcludedScotParlItem(cleanText) {
       return true;
     }
   }
-
   return false;
 }
 
@@ -620,7 +435,6 @@ function detectExcludedNoiseFlag(title, summary, docType, link) {
   ) {
     return true;
   }
-
   return EXCLUDED_NOISE_PATTERNS.some((p) => combined.includes(p));
 }
 
@@ -701,7 +515,6 @@ function evaluateStrictRelevance(committeeName, combinedText, matchedKeywords) {
     return { isRelevant: false, reason: "excluded-topic", beatCategory: null };
   }
 
-  // Always allow FMQ and PMQ sessions
   if (isFmqOrPmq(hay)) {
     return {
       isRelevant: true,
@@ -710,10 +523,8 @@ function evaluateStrictRelevance(committeeName, combinedText, matchedKeywords) {
     };
   }
 
-  if (EXCLUDED_NOISE_PATTERNS.some((p) => hay.includes(p))) {
-    if (!hay.includes("policy paper")) {
-      return { isRelevant: false, reason: "excluded-noise", beatCategory: null };
-    }
+  if (EXCLUDED_NOISE_PATTERNS.some((p) => hay.includes(p)) && !hay.includes("policy paper")) {
+    return { isRelevant: false, reason: "excluded-noise", beatCategory: null };
   }
 
   const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
@@ -727,27 +538,11 @@ function evaluateStrictRelevance(committeeName, combinedText, matchedKeywords) {
     };
   }
 
-  if (hasPrimaryCommittee(committeeName)) {
-    return {
-      isRelevant: true,
-      reason: "primary-committee+substantive-match",
-      beatCategory,
-    };
+  if (hasPrimaryCommittee(committeeName) || hasSecondaryCommittee(committeeName)) {
+    return { isRelevant: true, reason: "committee+substantive-match", beatCategory };
   }
 
-  if (hasSecondaryCommittee(committeeName)) {
-    return {
-      isRelevant: true,
-      reason: "secondary-committee+substantive-match",
-      beatCategory,
-    };
-  }
-
-  return {
-    isRelevant: true,
-    reason: "substantive-keyword-match",
-    beatCategory,
-  };
+  return { isRelevant: true, reason: "substantive-keyword-match", beatCategory };
 }
 
 function inferEventType(ev, activitySummary, businessSummary) {
@@ -763,16 +558,11 @@ function inferEventType(ev, activitySummary, businessSummary) {
 }
 
 function isAllowedReportDocType(docType, title, summary, link) {
-  if (isExcludedTopic(`${title || ""} ${summary || ""}`)) {
-    return false;
-  }
-  if (detectExcludedNoiseFlag(title, summary, docType, link)) {
-    return false;
-  }
+  if (isExcludedTopic(`${title || ""} ${summary || ""}`)) return false;
+  if (detectExcludedNoiseFlag(title, summary, docType, link)) return false;
 
   const dt = (docType || "").toLowerCase().trim();
   const hay = `${title || ""} ${summary || ""} ${dt}`.toLowerCase();
-
   if (ALLOWED_REPORT_DOC_TYPES.has(dt)) return true;
 
   return (
@@ -794,6 +584,335 @@ function normalizeTopicKey(text) {
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function sanitizeHttpsUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol === "https:" || u.protocol === "http:") return u.toString();
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function extractPdfAttachmentsFromContentApi(contentJson) {
+  const attachments = [];
+  const seen = new Set();
+
+  const walk = (node) => {
+    if (!node) return;
+    if (typeof node === "string") {
+      if (
+        node.includes("assets.publishing.service.gov.uk") &&
+        node.toLowerCase().includes(".pdf")
+      ) {
+        const cleanUrl = node.trim();
+        if (!seen.has(cleanUrl)) {
+          seen.add(cleanUrl);
+          attachments.push({ url: cleanUrl, title: "" });
+        }
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const entry of node) walk(entry);
+      return;
+    }
+    if (typeof node === "object") {
+      const candidateUrl =
+        typeof node.url === "string"
+          ? node.url
+          : typeof node.href === "string"
+            ? node.href
+            : "";
+      if (
+        candidateUrl &&
+        candidateUrl.includes("assets.publishing.service.gov.uk") &&
+        candidateUrl.toLowerCase().includes(".pdf")
+      ) {
+        const cleanUrl = candidateUrl.trim();
+        if (!seen.has(cleanUrl)) {
+          seen.add(cleanUrl);
+          attachments.push({
+            url: cleanUrl,
+            title: decodeHtmlText(node.title || node.label || ""),
+          });
+        }
+      }
+      for (const val of Object.values(node)) {
+        walk(val);
+      }
+    }
+  };
+
+  walk(contentJson?.details);
+  return attachments;
+}
+
+function isRelevantOpredPublication(title, description) {
+  const hay = `${title || ""} ${description || ""}`.toLowerCase();
+  if (OPRED_EXCLUDE_PATTERNS.some((p) => hay.includes(p))) return false;
+  if (isExcludedTopic(hay)) return false;
+  return OPRED_INCLUDE_PATTERNS.some((p) => hay.includes(p));
+}
+
+async function fetchOpredFilingsForReports({
+  backfillMode = false,
+  fromDate = DEFAULT_BACKFILL_FROM_DATE,
+} = {}) {
+  const items = [];
+  const slugMeta = new Map();
+  const minDate = backfillMode ? fromDate : null;
+
+  for (const slug of PINNED_OPRED_SLUGS) {
+    slugMeta.set(slug, {
+      slug,
+      title: "Cambo Field Development",
+      description: "OPRED offshore EIA / consent publication",
+      publicTimestamp: new Date().toISOString().slice(0, 10),
+      pinned: true,
+    });
+  }
+
+  try {
+    const searchUrl =
+      "https://www.gov.uk/api/search.json?filter_organisations=offshore-petroleum-regulator-for-environment-and-decommissioning&order=-public_timestamp&count=30&fields=title,link,description,public_timestamp";
+    const sRes = await fetch(searchUrl, {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
+      },
+    });
+    if (sRes.ok) {
+      const sData = await sRes.json();
+      const results = Array.isArray(sData?.results) ? sData.results : [];
+      for (const r of results) {
+        const rawLink = String(r?.link || "").replace(/^\/+/, "");
+        if (!rawLink.startsWith("government/publications/")) continue;
+        const title = decodeHtmlText(r?.title || "");
+        const description = decodeHtmlText(r?.description || "");
+        if (!isRelevantOpredPublication(title, description)) continue;
+        if (!slugMeta.has(rawLink)) {
+          slugMeta.set(rawLink, {
+            slug: rawLink,
+            title: title || rawLink,
+            description,
+            publicTimestamp: String(r?.public_timestamp || "").slice(0, 10),
+            pinned: false,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    console.error(`[syncer-v30] opred search error=${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  for (const [slug, meta] of Array.from(slugMeta.entries()).slice(0, 15)) {
+    try {
+      const cRes = await fetch(`https://www.gov.uk/api/content/${slug}`, {
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
+        },
+      });
+      if (!cRes.ok) continue;
+      const cJson = await cRes.json();
+      const pageTitle = decodeHtmlText(cJson?.title || meta.title);
+      const pageUrl = `https://www.gov.uk/${slug}`;
+      const updatedIso = String(
+        cJson?.public_updated_at || meta.publicTimestamp || new Date().toISOString()
+      ).slice(0, 10);
+      if (minDate && !meta.pinned && updatedIso < minDate) continue;
+
+      const attachments = extractPdfAttachmentsFromContentApi(cJson);
+      const chosen =
+        attachments.length > 6
+          ? [...attachments.slice(0, 2), ...attachments.slice(-4)]
+          : attachments;
+
+      for (let idx = 0; idx < chosen.length; idx++) {
+        const att = chosen[idx];
+        const fileName = decodeURIComponent(att.url.split("/").pop() || "OPRED Filing PDF").replace(/_/g, " ");
+        const docLabel = att.title || fileName;
+        const combined = `${pageTitle} ${docLabel} ${meta.description}`;
+        if (isExcludedTopic(combined)) continue;
+
+        items.push({
+          id: `opred-${slug.replace(/[^a-z0-9]+/gi, "-")}-${idx}`,
+          title: `OPRED: ${pageTitle} — ${docLabel}`,
+          source: "OPRED (GOV.UK)",
+          region: "UK",
+          parliament: "UK_PARL",
+          category: classifyBeatCategory(combined) || "Oil & Gas",
+          publishedIso: updatedIso,
+          summary: `Regulatory filing PDF attached to ${pageUrl}${meta.description ? ` — ${meta.description}` : ""}.`,
+          url: att.url,
+          docType: "EIA Notice",
+          committeeOrBody: "OPRED",
+          isCorrespondence: 0,
+          isExcludedNoise: 0,
+          matchedKeywords: getSubstantiveKeywords(getMatchedKeywords(combined)).join(", "),
+        });
+      }
+    } catch (err) {
+      console.error(`[syncer-v30] opred content error slug=${slug} err=${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return items;
+}
+
+export async function fetchExpandedRegulatorReports(timeoutMs = 5000) {
+  const orgs = [
+    "office-of-gas-and-electricity-markets",
+    "north-sea-transition-authority",
+    "the-crown-estate",
+    "welsh-government",
+  ];
+  const params = new URLSearchParams({
+    count: "20",
+    order: "-public_timestamp",
+    fields: "title,link,description,public_timestamp,format",
+  });
+  for (const slug of orgs) params.append("filter_any_organisations", slug);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://www.gov.uk/api/search.json?${params.toString()}`, {
+      signal: controller.signal,
+      headers: { Accept: "application/json", "User-Agent": "EnergyEditorialHub/1.0" },
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const rows = Array.isArray(data?.results) ? data.results : [];
+    const out = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const title = decodeHtmlText(r?.title || "");
+      const desc = decodeHtmlText(r?.description || "");
+      const hay = `${title} ${desc}`;
+      if (!title || isExcludedTopic(hay)) continue;
+      if (!/energy|grid|wind|hydrogen|ccs|ccus|oil|gas|nuclear|ofgem|nsta|neso|crown/i.test(hay)) {
+        continue;
+      }
+      const rawLink = String(r?.link || "");
+      const url = sanitizeHttpsUrl(rawLink.startsWith("http") ? rawLink : `https://www.gov.uk${rawLink}`);
+      if (!url) continue;
+      out.push({
+        id: `gov-reg-${i}-${String(r?.public_timestamp || "").slice(0, 10)}`,
+        title,
+        source: "GOV.UK Regulator",
+        region: "UK",
+        parliament: "UK_PARL",
+        category: classifyBeatCategory(hay) || "Policy & Regulation",
+        publishedIso: String(r?.public_timestamp || new Date().toISOString()).slice(0, 10),
+        summary: desc || "GOV.UK energy/regulator publication.",
+        url,
+        docType: String(r?.format || "Policy paper"),
+        committeeOrBody: "GOV.UK",
+        isCorrespondence: 0,
+        isExcludedNoise: 0,
+        matchedKeywords: "regulator,govuk",
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchStrictEnergyBills(timeoutMs = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch("https://bills-api.parliament.uk/api/v1/Bills?take=50", {
+      signal: controller.signal,
+      headers: { Accept: "application/json", "User-Agent": "EnergyEditorialHub/1.0" },
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const items = Array.isArray(data?.items) ? data.items : [];
+    return items
+      .filter((b) => isStrictIndustrialBill(b?.name || b?.title, b?.shortTitle || ""))
+      .map((b) => ({
+        id: `uk-bill-${b.billId}`,
+        title: `UK Bill: ${b.name || b.title}`,
+        source: "UK Parliament Bills",
+        region: "UK",
+        parliament: "UK_PARL",
+        category: classifyBeatCategory(`${b.name || ""} ${b.shortTitle || ""}`) || "Policy & Regulation",
+        publishedIso: String(b?.lastUpdate || new Date().toISOString()).slice(0, 10),
+        summary: b?.currentStage?.stageName
+          ? `Current stage: ${b.currentStage.stageName}.`
+          : "UK Parliament bill stage update.",
+        url: `https://bills.parliament.uk/bills/${b.billId}`,
+        docType: "Bill",
+        committeeOrBody: "UK Parliament",
+        isCorrespondence: 0,
+        isExcludedNoise: 0,
+        matchedKeywords: "bill,industrial",
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchHseEnergyNotices(timeoutMs = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch("https://press.hse.gov.uk/feed/", {
+      signal: controller.signal,
+      headers: { Accept: "application/rss+xml, application/xml, text/xml, */*" },
+    });
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const items = Array.from(xml.matchAll(/<item>([\s\S]*?)<\/item>/g)).slice(0, 40);
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      const block = items[i][1] || "";
+      const title = decodeHtmlText(block.match(/<title>([\s\S]*?)<\/title>/)?.[1]);
+      const desc = decodeHtmlText(block.match(/<description>([\s\S]*?)<\/description>/)?.[1]);
+      const link = sanitizeHttpsUrl(decodeHtmlText(block.match(/<link>([\s\S]*?)<\/link>/)?.[1]));
+      const pubDate = decodeHtmlText(block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1]);
+      const hay = `${title} ${desc}`;
+      if (!title || !link || isExcludedTopic(hay)) continue;
+      if (!/\boffshore\b|\binstallation\b|\bwell\b|\bpipeline\b|\brig\b|\bsubsea\b|\bcomah\b|\bwind turbine\b|\bsubstation\b/i.test(hay)) {
+        continue;
+      }
+      const parsed = pubDate ? new Date(pubDate) : new Date();
+      const publishedIso = (Number.isNaN(parsed.getTime()) ? new Date() : parsed)
+        .toISOString()
+        .slice(0, 10);
+      out.push({
+        id: `hse-${i}-${publishedIso}`,
+        title: `HSE: ${title}`,
+        source: "HSE (Energy/Offshore)",
+        region: "UK",
+        parliament: "UK_PARL",
+        category: classifyBeatCategory(hay) || "Oil & Gas",
+        publishedIso,
+        summary: desc.slice(0, 260) || "HSE offshore/energy notice.",
+        url: link,
+        docType: "Safety Notice",
+        committeeOrBody: "HSE",
+        isCorrespondence: 0,
+        isExcludedNoise: 0,
+        matchedKeywords: "hse,offshore",
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function extractScotParlEnergyItems(html, pageCfg, fallbackDateIso) {
@@ -820,16 +939,12 @@ function extractScotParlEnergyItems(html, pageCfg, fallbackDateIso) {
     const exactKey = `${fallbackDateIso}::${clean.toLowerCase()}`;
     const normTopic = normalizeTopicKey(clean);
     const normKey = `${fallbackDateIso}::${normTopic}`;
-    if (seenExact.has(exactKey) || (normTopic && seenNormalized.has(normKey))) {
-      continue;
-    }
+    if (seenExact.has(exactKey) || (normTopic && seenNormalized.has(normKey))) continue;
     seenExact.add(exactKey);
     if (normTopic) seenNormalized.add(normKey);
 
     const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
-    const kwList = isFmqOrPmq(clean)
-      ? [...substantiveKeywords, "FMQ/PMQ"]
-      : substantiveKeywords;
+    const kwList = isFmqOrPmq(clean) ? [...substantiveKeywords, "FMQ/PMQ"] : substantiveKeywords;
     const slug = (normTopic || clean.toLowerCase())
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "")
@@ -854,37 +969,33 @@ function extractScotParlEnergyItems(html, pageCfg, fallbackDateIso) {
       matchedKeywords: kwList.join(", "),
     });
   }
-
   return items;
 }
 
-// Ensure FMQ (weekly on Thursdays in Scottish Parliament) and PMQ (weekly on Wednesdays in UK Parliament)
-// are always present in radarItems even if not currently listed on the scraped/API page.
-function ensureStandingFmqAndPmq(radarItems, todayIso) {
+function getNextRecessSafeWeekdayIso(todayIso, targetDowUtc, minDateIso) {
   const baseDate = new Date(`${todayIso}T00:00:00Z`);
   const safeBase = Number.isNaN(baseDate.getTime()) ? new Date() : baseDate;
+  const candidate = new Date(safeBase);
+  const diff = (targetDowUtc - candidate.getUTCDay() + 7) % 7;
+  candidate.setUTCDate(candidate.getUTCDate() + diff);
+  let iso = candidate.toISOString().slice(0, 10);
+  if (minDateIso && iso < minDateIso) {
+    const minDt = new Date(`${minDateIso}T00:00:00Z`);
+    const minDiff = (targetDowUtc - minDt.getUTCDay() + 7) % 7;
+    minDt.setUTCDate(minDt.getUTCDate() + minDiff);
+    iso = minDt.toISOString().slice(0, 10);
+  }
+  return iso;
+}
 
-  // Next or current Thursday (UTC day 4) for FMQ
-  const fmqDate = new Date(safeBase);
-  const diffToThu = (4 - fmqDate.getUTCDay() + 7) % 7;
-  fmqDate.setUTCDate(fmqDate.getUTCDate() + diffToThu);
-  const fmqIso = fmqDate.toISOString().slice(0, 10);
+function ensureStandingFmqAndPmq(radarItems, todayIso) {
+  const fmqIso = getNextRecessSafeWeekdayIso(todayIso, 4, "2027-01-07");
+  const pmqIso = getNextRecessSafeWeekdayIso(todayIso, 3, "2027-01-06");
 
-  // Next or current Wednesday (UTC day 3) for PMQ
-  const pmqDate = new Date(safeBase);
-  const diffToWed = (3 - pmqDate.getUTCDay() + 7) % 7;
-  pmqDate.setUTCDate(pmqDate.getUTCDate() + diffToWed);
-  const pmqIso = pmqDate.toISOString().slice(0, 10);
-
-  const hasFmq = radarItems.some(
-    (item) => item.parliament === "SCOT_PARL" && isFmqOrPmq(item.title)
-  );
-  const hasPmq = radarItems.some(
-    (item) => item.parliament === "UK_PARL" && isFmqOrPmq(item.title)
-  );
+  const hasFmq = radarItems.some((item) => item.parliament === "SCOT_PARL" && isFmqOrPmq(item.title));
+  const hasPmq = radarItems.some((item) => item.parliament === "UK_PARL" && isFmqOrPmq(item.title));
 
   const additions = [];
-
   if (!hasFmq) {
     additions.push({
       id: `scot-fmq-${fmqIso}`,
@@ -895,7 +1006,7 @@ function ensureStandingFmqAndPmq(radarItems, todayIso) {
       category: "Policy & Regulation",
       dateIso: fmqIso,
       timeLabel: "12:00 GMT",
-      summary: "Weekly First Minister's Questions in the Scottish Parliament chamber.",
+      summary: "Next scheduled First Minister's Questions after winter recess.",
       url: "https://www.parliament.scot/chamber-and-committees/whats-on-and-watch-live/whats-on",
       liveStreamUrl: "https://www.scottishparliament.tv/",
       committeeOrBody: "Scottish Parliament Chamber",
@@ -905,7 +1016,6 @@ function ensureStandingFmqAndPmq(radarItems, todayIso) {
       matchedKeywords: "FMQ",
     });
   }
-
   if (!hasPmq) {
     additions.push({
       id: `uk-pmq-${pmqIso}`,
@@ -926,17 +1036,13 @@ function ensureStandingFmqAndPmq(radarItems, todayIso) {
       matchedKeywords: "PMQ",
     });
   }
-
   return [...radarItems, ...additions];
 }
-
-const DEFAULT_BACKFILL_FROM_DATE = "2026-12-01";
 
 function normalizeIsoDateParam(val, fallback) {
   if (!val) return fallback;
   const trimmed = String(val).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
-  return fallback;
+  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : fallback;
 }
 
 async function fetchRefinedFeeds({
@@ -948,232 +1054,86 @@ async function fetchRefinedFeeds({
   const reportItems = [];
   const todayIso = new Date().toISOString().slice(0, 10);
 
-  // 1. UK Parliament Committee Events (supports backfill from Dec 1 or default 14-day lookback)
-  const defaultFromDate = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
+  const defaultFromDate = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const fromDate = normalizeIsoDateParam(
     fromDateOverride,
     backfillMode ? DEFAULT_BACKFILL_FROM_DATE : defaultFromDate
   );
   const eventsTake = backfillMode ? 250 : 100;
-  const eventsUrl = `https://committees-api.parliament.uk/api/Events?FromDate=${fromDate}&take=${eventsTake}`;
 
   try {
-    const res = await fetch(eventsUrl, {
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-      },
-    });
-    console.log(`[syncer-v24] uk events status=${res.status} ok=${res.ok}`);
-
+    const res = await fetch(
+      `https://committees-api.parliament.uk/api/Events?FromDate=${fromDate}&take=${eventsTake}`,
+      { headers: { Accept: "application/json", "User-Agent": "EnergyEditorialHub/1.0" } }
+    );
     if (res.ok) {
       const data = await res.json();
-      const list = Array.isArray(data?.items) ? data.items : [];
-      console.log(`[syncer-v24] uk events rawCount=${list.length}`);
-
-      for (const ev of list) {
+      for (const ev of Array.isArray(data?.items) ? data.items : []) {
         if (!ev?.startDate) continue;
         const commName = getCommitteeNames(ev) || "UK Parliament Committee";
         const richText = collectEventRichText(ev, commName);
         const matchedKeywords = getMatchedKeywords(richText);
         const rel = evaluateStrictRelevance(commName, richText, matchedKeywords);
-
         if (!rel.isRelevant || !rel.beatCategory) continue;
 
         const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
-        const kwList = isFmqOrPmq(richText)
-          ? [...substantiveKeywords, "FMQ/PMQ"]
-          : substantiveKeywords;
-        const activitySummary = Array.isArray(ev?.activities)
-          ? ev.activities
-              .map((a) => a?.title || a?.name || a?.description || "")
-              .filter(Boolean)
-              .join("; ")
-          : "";
-        const businessSummary = Array.isArray(ev?.committeeBusinesses)
-          ? ev.committeeBusinesses
-              .map((b) => b?.title || b?.name || "")
-              .filter(Boolean)
-              .join("; ")
-          : "";
-        const eventTitle =
-          ev?.title ||
-          ev?.name ||
-          activitySummary ||
-          businessSummary ||
-          "Committee Session";
-        const fullTitle = `${commName} — ${eventTitle}`;
-        const locationText =
-          typeof ev?.location === "string"
-            ? ev.location
-            : ev?.location?.name || "";
-
+        const kwList = isFmqOrPmq(richText) ? [...substantiveKeywords, "FMQ/PMQ"] : substantiveKeywords;
         const dateIso = String(ev.startDate).slice(0, 10);
         const timeLabel = String(ev.startDate).includes("T")
           ? `${String(ev.startDate).slice(11, 16)} GMT`
           : "00:00 GMT";
+        const locationText = typeof ev?.location === "string" ? ev.location : ev?.location?.name || "";
 
         radarItems.push({
           id: `uk-ev-${ev.id ?? `${dateIso}-${radarItems.length}`}`,
-          title: fullTitle,
+          title: `${commName} — ${ev?.title || ev?.name || "Committee Session"}`,
           source: "UK Parliament",
           region: "UK",
           parliament: "UK_PARL",
           category: rel.beatCategory,
           dateIso,
           timeLabel,
-          summary:
-            [
-              locationText ? `Location: ${locationText}` : null,
-              activitySummary ? `Session: ${activitySummary}` : null,
-              businessSummary ? `Inquiry: ${businessSummary}` : null,
-            ]
-              .filter(Boolean)
-              .join(" · ") || "UK Parliament committee event.",
+          summary: locationText ? `Location: ${locationText}` : "UK Parliament committee event.",
           url: ev?.id
             ? `https://committees.parliament.uk/event/${ev.id}/formal-meeting/`
             : "https://committees.parliament.uk",
           liveStreamUrl: "https://www.parliamentlive.tv/Commons",
           committeeOrBody: commName,
           location: locationText || "Westminster, London",
-          eventType: inferEventType(ev, activitySummary, businessSummary),
+          eventType: inferEventType(ev, "", ""),
           isRelevant: 1,
           matchedKeywords: kwList.join(", "),
         });
       }
     }
   } catch (err) {
-    console.error(
-      `[syncer-v24] uk events error=${err instanceof Error ? err.message : String(err)}`
-    );
+    console.error(`[syncer-v30] uk events error=${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 2. UK Parliament Committee Business / Inquiries (/api/CommitteeBusiness)
-  const businessUrl =
-    "https://committees-api.parliament.uk/api/CommitteeBusiness?take=60";
   try {
-    const bizRes = await fetch(businessUrl, {
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-      },
-    });
-    console.log(`[syncer-v24] uk business status=${bizRes.status} ok=${bizRes.ok}`);
-
-    if (bizRes.ok) {
-      const bizData = await bizRes.json();
-      const bizList = Array.isArray(bizData?.items) ? bizData.items : [];
-      for (const biz of bizList) {
-        const commName = getCommitteeNames(biz) || "UK Parliament Committee";
-        const bizTitle = biz?.title || biz?.name || "";
-        const combined = `${commName} ${bizTitle}`;
-        if (!bizTitle) continue;
-
-        const matchedKeywords = getMatchedKeywords(combined);
-        const rel = evaluateStrictRelevance(commName, combined, matchedKeywords);
-        if (!rel.isRelevant || !rel.beatCategory) continue;
-
-        const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
-        const rawDate = biz?.startDate || biz?.openSubmissionDate || todayIso;
-        const dateIso = String(rawDate).slice(0, 10);
-
-        radarItems.push({
-          id: `uk-biz-${biz.id ?? `${dateIso}-${radarItems.length}`}`,
-          title: `${commName} — ${bizTitle}`,
-          source: "UK Parliament",
-          region: "UK",
-          parliament: "UK_PARL",
-          category: rel.beatCategory,
-          dateIso,
-          timeLabel: "Committee Inquiry",
-          summary: `Active committee business/inquiry: ${bizTitle}.`,
-          url: biz?.id
-            ? `https://committees.parliament.uk/work/${biz.id}/`
-            : "https://committees.parliament.uk",
-          liveStreamUrl: "https://www.parliamentlive.tv/Commons",
-          committeeOrBody: commName,
-          location: "Westminster, London",
-          eventType: "Committee inquiry",
-          isRelevant: 1,
-          matchedKeywords: substantiveKeywords.join(", "),
-        });
-      }
-    }
-  } catch (err) {
-    console.error(
-      `[syncer-v24] uk business error=${err instanceof Error ? err.message : String(err)}`
+    const pubRes = await fetch(
+      `https://committees-api.parliament.uk/api/Publications?take=${backfillMode ? 250 : 100}`,
+      { headers: { Accept: "application/json", "User-Agent": "EnergyEditorialHub/1.0" } }
     );
-  }
-
-  // 3. UK Parliament Committee Publications (filtered + populated new columns)
-  const pubsTake = backfillMode ? 250 : 100;
-  const pubsUrl = `https://committees-api.parliament.uk/api/Publications?take=${pubsTake}`;
-  try {
-    const pubRes = await fetch(pubsUrl, {
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-      },
-    });
-    console.log(`[syncer-v24] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
-
     if (pubRes.ok) {
       const pubData = await pubRes.json();
-      const pubs = Array.isArray(pubData?.items) ? pubData.items : [];
-      console.log(`[syncer-v24] uk pubs rawCount=${pubs.length}`);
-
-      for (const pub of pubs) {
+      for (const pub of Array.isArray(pubData?.items) ? pubData.items : []) {
         const commName = getCommitteeNames(pub) || "UK Parliament Committee";
         const pubTitle = pub?.description || pub?.title || "";
-        const pubType =
-          pub?.publicationType?.name ||
-          pub?.type?.name ||
-          "Committee Publication";
-        const businessTitle = Array.isArray(pub?.businesses)
-          ? pub.businesses.map((b) => b?.title || "").join(" ")
-          : "";
-        const combined = `${commName} ${pubTitle} ${businessTitle} ${pubType}`;
-        const summaryText = `${pubType}${businessTitle ? ` — ${businessTitle}` : ""}.`;
+        const pubType = pub?.publicationType?.name || pub?.type?.name || "Committee Publication";
+        const combined = `${commName} ${pubTitle} ${pubType}`;
         const pubUrl = pub?.id
           ? `https://committees.parliament.uk/publications/${pub.id}/documents/`
-          : `https://committees.parliament.uk/publications/?SearchTerm=${encodeURIComponent(
-              pubTitle.slice(0, 60)
-            )}`;
-
+          : "https://committees.parliament.uk/publications/";
         if (!pubTitle) continue;
-
-        const isCorr = detectCorrespondenceFlag(
-          pubTitle,
-          summaryText,
-          pubType,
-          pubUrl
-        );
-        const isNoise = detectExcludedNoiseFlag(
-          pubTitle,
-          summaryText,
-          pubType,
-          pubUrl
-        );
         const matchedKeywords = getMatchedKeywords(combined);
         const rel = evaluateStrictRelevance(commName, combined, matchedKeywords);
-
-        if (
-          !isAllowedReportDocType(pubType, pubTitle, summaryText, pubUrl) ||
-          !rel.isRelevant ||
-          !rel.beatCategory
-        ) {
+        if (!isAllowedReportDocType(pubType, pubTitle, pubType, pubUrl) || !rel.isRelevant || !rel.beatCategory) {
           continue;
         }
-
-        const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
-        const rawDate =
-          pub?.publicationStartDate ||
-          pub?.publishedDate ||
-          pub?.createdDate ||
-          todayIso;
-        const publishedIso = String(rawDate).slice(0, 10);
+        const publishedIso = String(
+          pub?.publicationStartDate || pub?.publishedDate || pub?.createdDate || todayIso
+        ).slice(0, 10);
         if (backfillMode && publishedIso < fromDate) continue;
 
         reportItems.push({
@@ -1184,169 +1144,69 @@ async function fetchRefinedFeeds({
           parliament: "UK_PARL",
           category: rel.beatCategory,
           publishedIso,
-          summary: summaryText,
+          summary: `${pubType}.`,
           url: pubUrl,
           docType: pubType,
           committeeOrBody: commName,
-          isCorrespondence: isCorr ? 1 : 0,
-          isExcludedNoise: isNoise ? 1 : 0,
-          matchedKeywords: substantiveKeywords.join(", "),
+          isCorrespondence: 0,
+          isExcludedNoise: 0,
+          matchedKeywords: getSubstantiveKeywords(matchedKeywords).join(", "),
         });
       }
     }
   } catch (err) {
-    console.error(
-      `[syncer-v24] uk pubs error=${err instanceof Error ? err.message : String(err)}`
-    );
+    console.error(`[syncer-v30] uk pubs error=${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 3b. OPRED GOV.UK Search + Atom + Content API filings (Cambo PDF, EIA notices, decommissioning, CCS)
   let opredFetchedCount = 0;
   try {
-    const opredItems = await fetchOpredFilingsForReports({
-      backfillMode,
-      fromDate,
-    });
+    const opredItems = await fetchOpredFilingsForReports({ backfillMode, fromDate });
     opredFetchedCount = opredItems.length;
     reportItems.push(...opredItems);
   } catch (err) {
-    console.error(
-      `[syncer-v24] opred fetch error=${err instanceof Error ? err.message : String(err)}`
-    );
+    console.error(`[syncer-v30] opred error=${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 4. DESNZ GOV.UK Atom Feed (policy papers only)
-  try {
-    const desnzUrl =
-      "https://www.gov.uk/government/organisations/department-for-energy-security-and-net-zero.atom";
-    const desnzRes = await fetch(desnzUrl, {
-      headers: {
-        Accept: "application/atom+xml, application/xml, text/xml, */*",
-        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-      },
-    });
-    console.log(`[syncer-v24] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
+  const [extraRegulator, strictBills, hseNotices] = await Promise.all([
+    fetchExpandedRegulatorReports(),
+    fetchStrictEnergyBills(),
+    fetchHseEnergyNotices(),
+  ]);
+  reportItems.push(...extraRegulator, ...strictBills, ...hseNotices);
 
-    if (desnzRes.ok) {
-      const xml = await desnzRes.text();
-      const entries = Array.from(
-        xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)
-      ).slice(0, backfillMode ? 150 : 50);
-
-      for (let i = 0; i < entries.length; i++) {
-        const block = entries[i][1] || "";
-        const title = decodeHtmlText(
-          block.match(/<title>([\s\S]*?)<\/title>/)?.[1]
-        );
-        const summary = decodeHtmlText(
-          block.match(/<summary>([\s\S]*?)<\/summary>/)?.[1] ||
-            block.match(/<content>([\s\S]*?)<\/content>/)?.[1]
-        );
-        const link = decodeHtmlText(
-          block.match(/<link[^>]*href=["']([^"']+)["']/)?.[1]
-        );
-        const updatedRaw = decodeHtmlText(
-          block.match(/<updated>([\s\S]*?)<\/updated>/)?.[1]
-        );
-
-        if (!title) continue;
-        const combined = `${title} ${summary}`;
-        const matchedKeywords = getMatchedKeywords(combined);
-        const rel = evaluateStrictRelevance("DESNZ", combined, matchedKeywords);
-        const isCorr = detectCorrespondenceFlag(
-          title,
-          summary,
-          "Policy paper",
-          link
-        );
-        const isNoise = detectExcludedNoiseFlag(
-          title,
-          summary,
-          "Policy paper",
-          link
-        );
-
-        if (!rel.isRelevant || !rel.beatCategory) continue;
-        if (!isAllowedReportDocType("Policy paper", title, summary, link)) {
-          continue;
-        }
-
-        const substantiveKeywords = getSubstantiveKeywords(matchedKeywords);
-        const dt = updatedRaw ? new Date(updatedRaw) : new Date();
-        const publishedIso = (Number.isNaN(dt.getTime()) ? new Date() : dt)
-          .toISOString()
-          .slice(0, 10);
-        if (backfillMode && publishedIso < fromDate) continue;
-        const finalUrl =
-          link ||
-          "https://www.gov.uk/government/organisations/department-for-energy-security-and-net-zero";
-
-        reportItems.push({
-          id: `desnz-${i}-${publishedIso}`,
-          title,
-          source: "DESNZ (Policy Paper)",
-          region: "UK",
-          parliament: "UK_PARL",
-          category: rel.beatCategory,
-          publishedIso,
-          summary: summary || "DESNZ policy paper.",
-          url: finalUrl,
-          docType: "Policy paper",
-          committeeOrBody: "DESNZ",
-          isCorrespondence: isCorr ? 1 : 0,
-          isExcludedNoise: isNoise ? 1 : 0,
-          matchedKeywords: substantiveKeywords.join(", "),
-        });
-      }
-    }
-  } catch (err) {
-    console.error(
-      `[syncer-v24] desnz error=${err instanceof Error ? err.message : String(err)}`
-    );
-  }
-
-  // 5. Scottish Parliament daily scrape (when scheduled at 02:00 UTC or forced via ?forceScotScrape=1)
   if (includeScotParl) {
     for (const pageCfg of SCOT_PARL_PAGES) {
       try {
         const r = await fetch(pageCfg.url, {
-          headers: {
-            Accept: "text/html,application/xhtml+xml,*/*",
-            "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-          },
+          headers: { Accept: "text/html,*/*", "User-Agent": "EnergyEditorialHub/1.0" },
         });
-        console.log(
-          `[syncer-v24] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
-        );
         if (r.ok) {
           const html = await r.text();
-          const scraped = extractScotParlEnergyItems(html, pageCfg, todayIso);
-          radarItems.push(...scraped);
+          radarItems.push(...extractScotParlEnergyItems(html, pageCfg, todayIso));
         }
       } catch (err) {
-        console.error(
-          `[syncer-v24] scotparl error=${err instanceof Error ? err.message : String(err)}`
-        );
+        console.error(`[syncer-v30] scotparl error=${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
 
-  // Always include FMQ and PMQ
   radarItems = ensureStandingFmqAndPmq(radarItems, todayIso);
 
-  // Deduplicate radar items by normalized date + topic + parliament
   const seenRadar = new Set();
   const dedupedRadar = radarItems.filter((item) => {
-    const normTitle = normalizeTopicKey(
-      String(item.title || "").replace(/^[^:—]+(?:—|:)\s*/, "")
-    );
+    if (isExcludedTopic(`${item.title} ${item.summary} ${item.committeeOrBody || ""}`)) return false;
+    const normTitle = normalizeTopicKey(String(item.title || "").replace(/^[^:—]+(?:—|:)\s*/, ""));
     const k = `${item.parliament || ""}::${item.dateIso || ""}::${normTitle || String(item.title || "").toLowerCase()}`;
     if (seenRadar.has(k)) return false;
     seenRadar.add(k);
     return true;
   });
 
-  return { radarItems: dedupedRadar, reportItems, opredFetchedCount };
+  const cleanReports = reportItems.filter(
+    (rep) => !isExcludedTopic(`${rep.title} ${rep.summary} ${rep.committeeOrBody || ""}`)
+  );
+
+  return { radarItems: dedupedRadar, reportItems: cleanReports, opredFetchedCount };
 }
 
 async function shouldRunScotParlScrape(env, forceScrape) {
@@ -1367,6 +1227,7 @@ async function shouldRunScotParlScrape(env, forceScrape) {
 async function insertNewOnlyRadarEvents(db, events, limit = 120) {
   let insertedCount = 0;
   for (const ev of events.slice(0, limit)) {
+    if (isExcludedTopic(`${ev.title} ${ev.summary} ${ev.committeeOrBody || ""}`)) continue;
     const res = await db
       .prepare(
         `INSERT INTO radar_events (
@@ -1396,17 +1257,15 @@ async function insertNewOnlyRadarEvents(db, events, limit = 120) {
         ev.matchedKeywords || null
       )
       .run();
-
-    if (res?.meta?.changes && res.meta.changes > 0) {
-      insertedCount += 1;
-    }
+    if (res?.meta?.changes && res.meta.changes > 0) insertedCount += 1;
   }
   return insertedCount;
 }
 
-async function insertNewOnlyPolicyReports(db, reports, limit = 120) {
+async function insertNewOnlyPolicyReports(db, reports, limit = 150) {
   let insertedCount = 0;
   for (const rep of reports.slice(0, limit)) {
+    if (isExcludedTopic(`${rep.title} ${rep.summary} ${rep.committeeOrBody || ""}`)) continue;
     const res = await db
       .prepare(
         `INSERT INTO policy_reports (
@@ -1434,16 +1293,10 @@ async function insertNewOnlyPolicyReports(db, reports, limit = 120) {
         rep.matchedKeywords || null
       )
       .run();
-
-    if (res?.meta?.changes && res.meta.changes > 0) {
-      insertedCount += 1;
-    }
+    if (res?.meta?.changes && res.meta.changes > 0) insertedCount += 1;
   }
   return insertedCount;
 }
-
-
-// --- Energy Voice WP REST (/wp-json/wp/v2/posts) -> D1 ev_articles (no pruning, includes thumbnails) ---
 
 function extractThumbnailFromWpPost(post) {
   if (!post || typeof post !== "object") return null;
@@ -1457,18 +1310,6 @@ function extractThumbnailFromWpPost(post) {
   return null;
 }
 
-function sanitizeHttpsUrl(raw) {
-  const s = String(raw || "").trim();
-  if (!s) return null;
-  try {
-    const u = new URL(s);
-    if (u.protocol === "https:" || u.protocol === "http:") return u.toString();
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 function mapWpArticleSectionToBeat(post) {
   const sections = Array.isArray(post?.yoast_head_json?.articleSection)
     ? post.yoast_head_json.articleSection.map((x) => decodeHtmlText(String(x || ""))).filter(Boolean)
@@ -1477,23 +1318,11 @@ function mapWpArticleSectionToBeat(post) {
   const excerpt = decodeHtmlText(post?.excerpt?.rendered || "");
   const url = String(post?.link || post?.url || "");
 
-  if (
-    /\/podcast\//i.test(url) ||
-    sections.some((s) => /podcast/i.test(s)) ||
-    /\bpodcast\b/i.test(title)
-  ) {
+  if (/\/podcast\//i.test(url) || sections.some((s) => /podcast/i.test(s)) || /\bpodcast\b/i.test(title)) {
     return "Podcast";
   }
-
   const preferred = sections.find((s) => !/^all news$/i.test(s));
-  if (preferred) {
-    return preferred;
-  }
-  if (sections.length > 0) {
-    return sections[0];
-  }
-
-  return classifyBeatCategory(`${title} ${excerpt} ${url}`) || "News";
+  return preferred || sections[0] || classifyBeatCategory(`${title} ${excerpt} ${url}`) || "News";
 }
 
 async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null } = {}) {
@@ -1505,21 +1334,13 @@ async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null
     _fields: "id,date,link,url,title,excerpt,author_name,featured_image_url,yoast_head_json",
   });
   if (afterIso && /^\d{4}-\d{2}-\d{2}/.test(String(afterIso))) {
-    const isoArg = String(afterIso).includes("T") ? String(afterIso) : `${afterIso}T00:00:00Z`;
-    params.set("after", isoArg);
+    params.set("after", String(afterIso).includes("T") ? String(afterIso) : `${afterIso}T00:00:00Z`);
   }
 
-  const endpoint = `https://www.energyvoice.com/wp-json/wp/v2/posts?${params.toString()}`;
-  const res = await fetch(endpoint, {
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
-    },
+  const res = await fetch(`https://www.energyvoice.com/wp-json/wp/v2/posts?${params.toString()}`, {
+    headers: { Accept: "application/json", "User-Agent": "EnergyEditorialHub/1.0" },
   });
-
-  if (!res.ok) {
-    throw new Error(`WP REST status=${res.status}`);
-  }
+  if (!res.ok) throw new Error(`WP REST status=${res.status}`);
 
   const totalPagesHeader = res.headers.get("X-WP-TotalPages");
   const totalPages = totalPagesHeader ? Number.parseInt(totalPagesHeader, 10) || null : null;
@@ -1528,38 +1349,24 @@ async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null
 
   const articles = [];
   let oldestDate = null;
-
   for (const post of posts) {
-    const url = String(post?.link || post?.url || "").trim();
+    const safeUrl = sanitizeHttpsUrl(String(post?.link || post?.url || ""));
     const title = decodeHtmlText(post?.title?.rendered || "");
-    if (!url || !title) continue;
-
-    const rawDate = String(post?.date || post?.yoast_head_json?.article_published_time || "");
-    const publishedIso = rawDate.slice(0, 10) || new Date().toISOString().slice(0, 10);
-    if (!oldestDate || publishedIso < oldestDate) {
-      oldestDate = publishedIso;
-    }
-
-    const excerpt = decodeHtmlText(post?.excerpt?.rendered || "").slice(0, 400);
-    const authorName = decodeHtmlText(post?.author_name || post?.yoast_head_json?.author || "");
-    const safeUrl = sanitizeHttpsUrl(url);
-    if (!safeUrl) continue;
-    const thumbnailUrl = sanitizeHttpsUrl(extractThumbnailFromWpPost(post));
-    const category = mapWpArticleSectionToBeat(post);
-
+    if (!safeUrl || !title) continue;
+    const publishedIso = String(post?.date || post?.yoast_head_json?.article_published_time || "").slice(0, 10) ||
+      new Date().toISOString().slice(0, 10);
+    if (!oldestDate || publishedIso < oldestDate) oldestDate = publishedIso;
     articles.push({
       url: safeUrl,
-      wpId: Number.isFinite(Number(post?.id)) ? Number(post.id) : null,
       title,
       publishedIso,
-      excerpt,
-      authorName: authorName || null,
-      category,
-      thumbnailUrl,
+      excerpt: decodeHtmlText(post?.excerpt?.rendered || "").slice(0, 400),
+      authorName: decodeHtmlText(post?.author_name || post?.yoast_head_json?.author || "") || null,
+      category: mapWpArticleSectionToBeat(post),
+      thumbnailUrl: sanitizeHttpsUrl(extractThumbnailFromWpPost(post)),
       source: "Energy Voice",
     });
   }
-
   return { page: safePage, perPage: safePerPage, totalPages, oldestDate, articles };
 }
 
@@ -1589,10 +1396,7 @@ async function upsertEvArticlesToD1(db, articles) {
         art.authorName
       )
       .run();
-
-    if (res?.meta?.changes && res.meta.changes > 0) {
-      insertedCount += 1;
-    }
+    if (res?.meta?.changes && res.meta.changes > 0) insertedCount += 1;
   }
   return insertedCount;
 }
@@ -1600,34 +1404,9 @@ async function upsertEvArticlesToD1(db, articles) {
 async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterIso = null } = {}) {
   const batch = await fetchEnergyVoiceWpPosts({ page, perPage, afterIso });
   if (!env?.DB) {
-    return {
-      d1Connected: false,
-      page: batch.page,
-      perPage: batch.perPage,
-      totalPages: batch.totalPages,
-      oldestDate: batch.oldestDate,
-      fetched: batch.articles.length,
-      insertedOrUpdated: 0,
-    };
+    return { d1Connected: false, fetched: batch.articles.length, insertedOrUpdated: 0 };
   }
-
-  let insertedOrUpdated = 0;
-  try {
-    insertedOrUpdated = await upsertEvArticlesToD1(env.DB, batch.articles);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[syncer-v24] ev_articles upsert error=${msg}`);
-    return {
-      d1Connected: true,
-      page: batch.page,
-      perPage: batch.perPage,
-      totalPages: batch.totalPages,
-      oldestDate: batch.oldestDate,
-      fetched: batch.articles.length,
-      insertedOrUpdated: 0,
-      error: msg,
-    };
-  }
+  const insertedOrUpdated = await upsertEvArticlesToD1(env.DB, batch.articles);
   await env.DB.prepare(
     `INSERT INTO feed_sync_state (feed_key, last_synced_at, item_count, status)
      VALUES ('ev_articles', datetime('now'), ?, ?)
@@ -1638,16 +1417,7 @@ async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterI
   )
     .bind(insertedOrUpdated, batch.articles.length > 0 ? "ok" : "empty")
     .run();
-
-  return {
-    d1Connected: true,
-    page: batch.page,
-    perPage: batch.perPage,
-    totalPages: batch.totalPages,
-    oldestDate: batch.oldestDate,
-    fetched: batch.articles.length,
-    insertedOrUpdated,
-  };
+  return { d1Connected: true, fetched: batch.articles.length, insertedOrUpdated };
 }
 
 async function syncFeedsToD1(env, options = {}) {
@@ -1656,8 +1426,7 @@ async function syncFeedsToD1(env, options = {}) {
     ? normalizeIsoDateParam(options.fromDate, DEFAULT_BACKFILL_FROM_DATE)
     : null;
   const runScotScrape =
-    backfillMode ||
-    (await shouldRunScotParlScrape(env, Boolean(options.forceScotScrape)));
+    backfillMode || (await shouldRunScotParlScrape(env, Boolean(options.forceScotScrape)));
   const { radarItems, reportItems, opredFetchedCount } = await fetchRefinedFeeds({
     includeScotParl: runScotScrape,
     fromDateOverride: effectiveFromDate,
@@ -1667,29 +1436,16 @@ async function syncFeedsToD1(env, options = {}) {
   if (!env?.DB) {
     return {
       d1Connected: false,
-      mode: "v24-ev-author-categories",
-      backfillDec1: backfillMode,
-      fromDate: effectiveFromDate,
-      scotParlScrapeRan: runScotScrape,
+      mode: "v30-strict-industrial",
       radarFetched: radarItems.length,
-      radarInsertedNew: 0,
+      reportsFetched: reportItems.length,
       opredFetched: opredFetchedCount,
-    reportsFetched: reportItems.length,
-      reportsInsertedNew: 0,
     };
   }
 
-  const batchLimit = backfillMode ? 300 : 120;
-  const radarInsertedNew = await insertNewOnlyRadarEvents(
-    env.DB,
-    radarItems,
-    batchLimit
-  );
-  const reportsInsertedNew = await insertNewOnlyPolicyReports(
-    env.DB,
-    reportItems,
-    batchLimit
-  );
+  const batchLimit = backfillMode ? 300 : 150;
+  const radarInsertedNew = await insertNewOnlyRadarEvents(env.DB, radarItems, batchLimit);
+  const reportsInsertedNew = await insertNewOnlyPolicyReports(env.DB, reportItems, batchLimit);
 
   const syncSql = `
     INSERT INTO feed_sync_state (feed_key, last_synced_at, item_count, status)
@@ -1699,20 +1455,10 @@ async function syncFeedsToD1(env, options = {}) {
       item_count = excluded.item_count,
       status = excluded.status
   `;
-
   const stmts = [
-    env.DB.prepare(syncSql).bind(
-      "radar_events",
-      radarInsertedNew,
-      radarInsertedNew > 0 ? "ok" : "no-new-items"
-    ),
-    env.DB.prepare(syncSql).bind(
-      "policy_reports",
-      reportsInsertedNew,
-      reportsInsertedNew > 0 ? "ok" : "no-new-items"
-    ),
+    env.DB.prepare(syncSql).bind("radar_events", radarInsertedNew, radarInsertedNew > 0 ? "ok" : "no-new-items"),
+    env.DB.prepare(syncSql).bind("policy_reports", reportsInsertedNew, reportsInsertedNew > 0 ? "ok" : "no-new-items"),
   ];
-
   if (runScotScrape) {
     stmts.push(
       env.DB.prepare(syncSql).bind(
@@ -1722,12 +1468,7 @@ async function syncFeedsToD1(env, options = {}) {
       )
     );
   }
-
   await env.DB.batch(stmts);
-
-  console.log(
-    `[syncer-v24] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
-  );
 
   let evArticlesSync = { fetched: 0, insertedOrUpdated: 0 };
   try {
@@ -1737,17 +1478,13 @@ async function syncFeedsToD1(env, options = {}) {
       afterIso: backfillMode ? "2024-12-21" : null,
     });
   } catch (err) {
-    console.error(
-      `[syncer-v24] ev_articles sync error=${err instanceof Error ? err.message : String(err)}`
-    );
+    console.error(`[syncer-v30] ev_articles sync error=${err instanceof Error ? err.message : String(err)}`);
   }
 
   return {
     d1Connected: true,
-    mode: "v24-ev-author-categories",
+    mode: "v30-strict-industrial",
     evArticles: evArticlesSync,
-    backfillDec1: backfillMode,
-    fromDate: effectiveFromDate,
     scotParlScrapeRan: runScotScrape,
     radarFetched: radarItems.length,
     radarInsertedNew,
@@ -1760,39 +1497,20 @@ async function syncFeedsToD1(env, options = {}) {
 export default {
   async scheduled(controller, env, ctx) {
     const utcHour = new Date(controller.scheduledTime).getUTCHours();
-    const isTwoAmScrapeWindow = utcHour === 2;
-    console.log(
-      `[syncer-v24] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
-    );
-    ctx.waitUntil(
-      syncFeedsToD1(env, { forceScotScrape: isTwoAmScrapeWindow })
-        .then((res) => {
-          console.log(
-            `[syncer-v24] cron done evFetched=${res?.evArticles?.fetched ?? 0} evInserted=${res?.evArticles?.insertedOrUpdated ?? 0}`
-          );
-        })
-        .catch((err) => {
-          console.error(
-            `[syncer-v24] cron error=${err instanceof Error ? err.message : String(err)}`
-          );
-        })
-    );
+    ctx.waitUntil(syncFeedsToD1(env, { forceScotScrape: utcHour === 2 }));
   },
 
   async fetch(request, env) {
     try {
       const url = new URL(request.url);
       if (url.pathname === "/sync" || url.pathname === "/backfill-dec1") {
-        const forceScotScrape = url.searchParams.get("forceScotScrape") === "1";
-        const backfillDec1 =
-          url.pathname === "/backfill-dec1" ||
-          url.searchParams.get("backfillDec1") === "1" ||
-          url.searchParams.get("fromDate") === "2026-12-01";
-        const fromDate = url.searchParams.get("fromDate") || DEFAULT_BACKFILL_FROM_DATE;
         const result = await syncFeedsToD1(env, {
-          forceScotScrape,
-          backfillDec1,
-          fromDate,
+          forceScotScrape: url.searchParams.get("forceScotScrape") === "1",
+          backfillDec1:
+            url.pathname === "/backfill-dec1" ||
+            url.searchParams.get("backfillDec1") === "1" ||
+            url.searchParams.get("fromDate") === "2026-12-01",
+          fromDate: url.searchParams.get("fromDate") || DEFAULT_BACKFILL_FROM_DATE,
         });
         return new Response(JSON.stringify(result, null, 2), {
           status: 200,
@@ -1800,10 +1518,11 @@ export default {
         });
       }
       if (url.pathname === "/backfill-ev") {
-        const page = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
-        const perPage = Number.parseInt(url.searchParams.get("perPage") || "40", 10) || 40;
-        const afterIso = url.searchParams.get("after") || "2024-12-21";
-        const result = await syncEnergyVoiceArticlesToD1(env, { page, perPage, afterIso });
+        const result = await syncEnergyVoiceArticlesToD1(env, {
+          page: Number.parseInt(url.searchParams.get("page") || "1", 10) || 1,
+          perPage: Number.parseInt(url.searchParams.get("perPage") || "40", 10) || 40,
+          afterIso: url.searchParams.get("after") || "2024-12-21",
+        });
         return new Response(JSON.stringify(result, null, 2), {
           status: 200,
           headers: { "Content-Type": "application/json" },
@@ -1811,49 +1530,10 @@ export default {
       }
       return env.ASSETS ? env.ASSETS.fetch(request) : new Response("OK");
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[syncer-v24] fetch unhandled error=${msg}`);
-      return new Response(JSON.stringify({ ok: false, error: msg }, null, 2), {
-        status: 500,
-        headers: { "Content-Type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }, null, 2),
+        { status: 500, headers: { "Content-Type": "application/json" } }
+      );
     }
   },
 };
-
-
-// v30 bounded regulator & devolved GOV.UK search helper (noise-filtered)
-export async function fetchExpandedRegulatorReports(timeoutMs = 5000) {
-  const orgs = [
-    "office-of-gas-and-electricity-markets",
-    "north-sea-transition-authority",
-    "the-crown-estate",
-    "welsh-government",
-  ];
-  const params = new URLSearchParams({
-    count: "20",
-    order: "-public_timestamp",
-    fields: "title,link,description,public_timestamp,format",
-  });
-  for (const slug of orgs) params.append("filter_any_organisations", slug);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(`https://www.gov.uk/api/search.json?${params.toString()}`, {
-      signal: controller.signal,
-      headers: { Accept: "application/json" },
-    });
-    if (!res.ok) return [];
-    const data = await res.json();
-    const rows = Array.isArray(data?.results) ? data.results : [];
-    return rows.filter((r) => {
-      const hay = `${r?.title || ""} ${r?.description || ""}`.toLowerCase();
-      if (/correspondence|public notice|transcript|privacy notice/i.test(hay)) return false;
-      return /energy|grid|wind|hydrogen|ccs|ccus|oil|gas|nuclear|ofgem|nsta|neso|crown/i.test(hay);
-    });
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
-  }
-}

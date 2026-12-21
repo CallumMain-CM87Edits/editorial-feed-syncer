@@ -707,7 +707,7 @@ async function fetchOpredFilingsForReports({
       }
     }
   } catch (err) {
-    console.error(`[syncer-v30] opred search error=${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[syncer-v1] opred search error=${err instanceof Error ? err.message : String(err)}`);
   }
 
   for (const [slug, meta] of Array.from(slugMeta.entries()).slice(0, 15)) {
@@ -758,7 +758,7 @@ async function fetchOpredFilingsForReports({
         });
       }
     } catch (err) {
-      console.error(`[syncer-v30] opred content error slug=${slug} err=${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[syncer-v1] opred content error slug=${slug} err=${err instanceof Error ? err.message : String(err)}`);
     }
   }
   return items;
@@ -1107,7 +1107,7 @@ async function fetchRefinedFeeds({
       }
     }
   } catch (err) {
-    console.error(`[syncer-v30] uk events error=${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[syncer-v1] uk events error=${err instanceof Error ? err.message : String(err)}`);
   }
 
   try {
@@ -1155,7 +1155,7 @@ async function fetchRefinedFeeds({
       }
     }
   } catch (err) {
-    console.error(`[syncer-v30] uk pubs error=${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[syncer-v1] uk pubs error=${err instanceof Error ? err.message : String(err)}`);
   }
 
   let opredFetchedCount = 0;
@@ -1164,7 +1164,7 @@ async function fetchRefinedFeeds({
     opredFetchedCount = opredItems.length;
     reportItems.push(...opredItems);
   } catch (err) {
-    console.error(`[syncer-v30] opred error=${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[syncer-v1] opred error=${err instanceof Error ? err.message : String(err)}`);
   }
 
   const [extraRegulator, strictBills, hseNotices] = await Promise.all([
@@ -1185,7 +1185,7 @@ async function fetchRefinedFeeds({
           radarItems.push(...extractScotParlEnergyItems(html, pageCfg, todayIso));
         }
       } catch (err) {
-        console.error(`[syncer-v30] scotparl error=${err instanceof Error ? err.message : String(err)}`);
+        console.error(`[syncer-v1] scotparl error=${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
@@ -1325,13 +1325,21 @@ function mapWpArticleSectionToBeat(post) {
   return preferred || sections[0] || classifyBeatCategory(`${title} ${excerpt} ${url}`) || "News";
 }
 
+function normalizeWpTimestamp(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  const parsed = new Date(s);
+  if (Number.isNaN(parsed.getTime())) return s;
+  return parsed.toISOString();
+}
+
 async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null } = {}) {
   const safePage = Math.max(1, Number.parseInt(String(page), 10) || 1);
   const safePerPage = Math.min(100, Math.max(1, Number.parseInt(String(perPage), 10) || 40));
   const params = new URLSearchParams({
     page: String(safePage),
     per_page: String(safePerPage),
-    _fields: "id,date,link,url,title,excerpt,author_name,featured_image_url,yoast_head_json",
+    _fields: "id,date,date_gmt,link,url,title,excerpt,author_name,featured_image_url,yoast_head_json",
   });
   if (afterIso && /^\d{4}-\d{2}-\d{2}/.test(String(afterIso))) {
     params.set("after", String(afterIso).includes("T") ? String(afterIso) : `${afterIso}T00:00:00Z`);
@@ -1353,13 +1361,17 @@ async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null
     const safeUrl = sanitizeHttpsUrl(String(post?.link || post?.url || ""));
     const title = decodeHtmlText(post?.title?.rendered || "");
     if (!safeUrl || !title) continue;
-    const publishedIso = String(post?.date || post?.yoast_head_json?.article_published_time || "").slice(0, 10) ||
-      new Date().toISOString().slice(0, 10);
+    const rawTimestamp = String(
+      post?.date_gmt || post?.yoast_head_json?.article_published_time || post?.date || ""
+    );
+    const publishedAt = normalizeWpTimestamp(rawTimestamp);
+    const publishedIso = (publishedAt || rawTimestamp || new Date().toISOString()).slice(0, 10);
     if (!oldestDate || publishedIso < oldestDate) oldestDate = publishedIso;
     articles.push({
       url: safeUrl,
       title,
       publishedIso,
+      publishedAt,
       excerpt: decodeHtmlText(post?.excerpt?.rendered || "").slice(0, 400),
       authorName: decodeHtmlText(post?.author_name || post?.yoast_head_json?.author || "") || null,
       category: mapWpArticleSectionToBeat(post),
@@ -1373,29 +1385,58 @@ async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null
 async function upsertEvArticlesToD1(db, articles) {
   let insertedCount = 0;
   for (const art of articles) {
-    const res = await db
-      .prepare(
-        `INSERT INTO ev_articles (
-          url, title, published_iso, excerpt,
-          category, source, updated_at, thumbnail_url, author_name
-        ) VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
-        ON CONFLICT(url) DO UPDATE SET
-          category = COALESCE(excluded.category, ev_articles.category),
-          thumbnail_url = COALESCE(excluded.thumbnail_url, ev_articles.thumbnail_url),
-          author_name = COALESCE(excluded.author_name, ev_articles.author_name),
-          updated_at = datetime('now')`
-      )
-      .bind(
-        art.url,
-        art.title,
-        art.publishedIso,
-        art.excerpt || "",
-        art.category || "News",
-        art.source || "Energy Voice",
-        art.thumbnailUrl,
-        art.authorName
-      )
-      .run();
+    let res;
+    try {
+      res = await db
+        .prepare(
+          `INSERT INTO ev_articles (
+            url, title, published_iso, published_at, excerpt,
+            category, source, updated_at, thumbnail_url, author_name
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
+          ON CONFLICT(url) DO UPDATE SET
+            published_at = COALESCE(excluded.published_at, ev_articles.published_at),
+            category = COALESCE(excluded.category, ev_articles.category),
+            thumbnail_url = COALESCE(excluded.thumbnail_url, ev_articles.thumbnail_url),
+            author_name = COALESCE(excluded.author_name, ev_articles.author_name),
+            updated_at = datetime('now')`
+        )
+        .bind(
+          art.url,
+          art.title,
+          art.publishedIso,
+          art.publishedAt || null,
+          art.excerpt || "",
+          art.category || "News",
+          art.source || "Energy Voice",
+          art.thumbnailUrl,
+          art.authorName
+        )
+        .run();
+    } catch {
+      res = await db
+        .prepare(
+          `INSERT INTO ev_articles (
+            url, title, published_iso, excerpt,
+            category, source, updated_at, thumbnail_url, author_name
+          ) VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
+          ON CONFLICT(url) DO UPDATE SET
+            category = COALESCE(excluded.category, ev_articles.category),
+            thumbnail_url = COALESCE(excluded.thumbnail_url, ev_articles.thumbnail_url),
+            author_name = COALESCE(excluded.author_name, ev_articles.author_name),
+            updated_at = datetime('now')`
+        )
+        .bind(
+          art.url,
+          art.title,
+          art.publishedIso,
+          art.excerpt || "",
+          art.category || "News",
+          art.source || "Energy Voice",
+          art.thumbnailUrl,
+          art.authorName
+        )
+        .run();
+    }
     if (res?.meta?.changes && res.meta.changes > 0) insertedCount += 1;
   }
   return insertedCount;
@@ -1436,7 +1477,7 @@ async function syncFeedsToD1(env, options = {}) {
   if (!env?.DB) {
     return {
       d1Connected: false,
-      mode: "v30-strict-industrial",
+      mode: "v1-strict-industrial",
       radarFetched: radarItems.length,
       reportsFetched: reportItems.length,
       opredFetched: opredFetchedCount,
@@ -1478,12 +1519,12 @@ async function syncFeedsToD1(env, options = {}) {
       afterIso: backfillMode ? "2024-12-21" : null,
     });
   } catch (err) {
-    console.error(`[syncer-v30] ev_articles sync error=${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[syncer-v1] ev_articles sync error=${err instanceof Error ? err.message : String(err)}`);
   }
 
   return {
     d1Connected: true,
-    mode: "v30-strict-industrial",
+    mode: "v1-strict-industrial",
     evArticles: evArticlesSync,
     scotParlScrapeRan: runScotScrape,
     radarFetched: radarItems.length,

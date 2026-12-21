@@ -233,9 +233,13 @@ function isRelevantOpredPublication(title, description) {
   return OPRED_INCLUDE_PATTERNS.some((p) => hay.includes(p));
 }
 
-async function fetchOpredFilingsForReports() {
+async function fetchOpredFilingsForReports({
+  backfillMode = false,
+  fromDate = DEFAULT_BACKFILL_FROM_DATE,
+} = {}) {
   const items = [];
   const slugMeta = new Map();
+  const minDate = backfillMode ? fromDate : null;
 
   for (const slug of PINNED_OPRED_SLUGS) {
     slugMeta.set(slug, {
@@ -243,24 +247,26 @@ async function fetchOpredFilingsForReports() {
       title: "Cambo Field Development",
       description: "OPRED offshore EIA / consent publication",
       publicTimestamp: new Date().toISOString().slice(0, 10),
+      pinned: true,
     });
   }
 
-  // Discover recent OPRED publications via GOV.UK Search API
+  // 1. Discover recent OPRED publications via GOV.UK Search API
   try {
     const searchUrl =
-      "https://www.gov.uk/api/search.json?filter_organisations=offshore-petroleum-regulator-for-environment-and-decommissioning&order=-public_timestamp&count=25&fields=title,link,description,public_timestamp";
+      "https://www.gov.uk/api/search.json?filter_organisations=offshore-petroleum-regulator-for-environment-and-decommissioning&order=-public_timestamp&count=30&fields=title,link,description,public_timestamp";
     const sRes = await fetch(searchUrl, {
       headers: {
         Accept: "application/json",
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v17] opred search status=${sRes.status} ok=${sRes.ok}`);
+    console.log(`[syncer-v18] opred search status=${sRes.status} ok=${sRes.ok}`);
 
     if (sRes.ok) {
       const sData = await sRes.json();
       const results = Array.isArray(sData?.results) ? sData.results : [];
+      console.log(`[syncer-v18] opred search rawResults=${results.length}`);
       for (const r of results) {
         const rawLink = String(r?.link || "").replace(/^\/+/, "");
         if (!rawLink.startsWith("government/publications/")) continue;
@@ -273,18 +279,67 @@ async function fetchOpredFilingsForReports() {
             title: title || rawLink,
             description,
             publicTimestamp: String(r?.public_timestamp || "").slice(0, 10),
+            pinned: false,
           });
         }
       }
     }
   } catch (err) {
     console.error(
-      `[syncer-v17] opred search error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v18] opred search error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
-  // Resolve PDF attachments via GOV.UK Content API
-  for (const [slug, meta] of Array.from(slugMeta.entries()).slice(0, 12)) {
+  // 2. Fallback discovery via OPRED GOV.UK Atom feed
+  try {
+    const opredAtomUrl =
+      "https://www.gov.uk/government/organisations/offshore-petroleum-regulator-for-environment-and-decommissioning.atom";
+    const aRes = await fetch(opredAtomUrl, {
+      headers: {
+        Accept: "application/atom+xml, application/xml, text/xml, */*",
+        "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
+      },
+    });
+    console.log(`[syncer-v18] opred atom status=${aRes.status} ok=${aRes.ok}`);
+    if (aRes.ok) {
+      const xml = await aRes.text();
+      const entries = Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)).slice(0, 30);
+      for (const entryMatch of entries) {
+        const block = entryMatch[1] || "";
+        const title = decodeHtmlText(block.match(/<title>([\s\S]*?)<\/title>/)?.[1]);
+        const summary = decodeHtmlText(
+          block.match(/<summary>([\s\S]*?)<\/summary>/)?.[1] ||
+            block.match(/<content>([\s\S]*?)<\/content>/)?.[1]
+        );
+        const link = decodeHtmlText(
+          block.match(/<link[^>]*href=["']([^"']+)["']/)?.[1]
+        );
+        const updatedRaw = decodeHtmlText(
+          block.match(/<updated>([\s\S]*?)<\/updated>/)?.[1]
+        );
+        const slugMatch = link.match(/gov\.uk\/(government\/publications\/[^?#]+)/i);
+        if (!slugMatch) continue;
+        const slug = slugMatch[1].replace(/\/+$/, "");
+        if (!isRelevantOpredPublication(title, summary)) continue;
+        if (!slugMeta.has(slug)) {
+          slugMeta.set(slug, {
+            slug,
+            title: title || slug,
+            description: summary,
+            publicTimestamp: String(updatedRaw || "").slice(0, 10),
+            pinned: false,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    console.error(
+      `[syncer-v18] opred atom error=${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  // 3. Resolve PDF attachments via GOV.UK Content API
+  for (const [slug, meta] of Array.from(slugMeta.entries()).slice(0, 15)) {
     try {
       const contentUrl = `https://www.gov.uk/api/content/${slug}`;
       const cRes = await fetch(contentUrl, {
@@ -294,7 +349,7 @@ async function fetchOpredFilingsForReports() {
         },
       });
       console.log(
-        `[syncer-v17] opred content slug=${slug} status=${cRes.status} ok=${cRes.ok}`
+        `[syncer-v18] opred content slug=${slug} status=${cRes.status} ok=${cRes.ok}`
       );
       if (!cRes.ok) continue;
 
@@ -304,10 +359,19 @@ async function fetchOpredFilingsForReports() {
       const updatedIso = String(
         cJson?.public_updated_at || meta.publicTimestamp || new Date().toISOString()
       ).slice(0, 10);
-      if (backfillMode && updatedIso < DEFAULT_BACKFILL_FROM_DATE) continue;
+
+      if (minDate && !meta.pinned && updatedIso < minDate) continue;
 
       const attachments = extractPdfAttachmentsFromContentApi(cJson);
-      const chosenAttachments = attachments.slice(0, 5);
+      console.log(
+        `[syncer-v18] opred slug=${slug} pdfCount=${attachments.length} updated=${updatedIso}`
+      );
+
+      // Prioritize newest/most recent PDFs alongside primary attachments
+      const chosenAttachments =
+        attachments.length > 6
+          ? [...attachments.slice(0, 2), ...attachments.slice(-4)]
+          : attachments;
 
       for (let idx = 0; idx < chosenAttachments.length; idx++) {
         const att = chosenAttachments[idx];
@@ -343,7 +407,7 @@ async function fetchOpredFilingsForReports() {
       }
     } catch (err) {
       console.error(
-        `[syncer-v17] opred content error slug=${slug} err=${
+        `[syncer-v18] opred content error slug=${slug} err=${
           err instanceof Error ? err.message : String(err)
         }`
       );
@@ -898,12 +962,12 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v17] uk events status=${res.status} ok=${res.ok}`);
+    console.log(`[syncer-v18] uk events status=${res.status} ok=${res.ok}`);
 
     if (res.ok) {
       const data = await res.json();
       const list = Array.isArray(data?.items) ? data.items : [];
-      console.log(`[syncer-v17] uk events rawCount=${list.length}`);
+      console.log(`[syncer-v18] uk events rawCount=${list.length}`);
 
       for (const ev of list) {
         if (!ev?.startDate) continue;
@@ -978,7 +1042,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v17] uk events error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v18] uk events error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -992,7 +1056,7 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v17] uk business status=${bizRes.status} ok=${bizRes.ok}`);
+    console.log(`[syncer-v18] uk business status=${bizRes.status} ok=${bizRes.ok}`);
 
     if (bizRes.ok) {
       const bizData = await bizRes.json();
@@ -1035,7 +1099,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v17] uk business error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v18] uk business error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1049,12 +1113,12 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v17] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
+    console.log(`[syncer-v18] uk pubs status=${pubRes.status} ok=${pubRes.ok}`);
 
     if (pubRes.ok) {
       const pubData = await pubRes.json();
       const pubs = Array.isArray(pubData?.items) ? pubData.items : [];
-      console.log(`[syncer-v17] uk pubs rawCount=${pubs.length}`);
+      console.log(`[syncer-v18] uk pubs rawCount=${pubs.length}`);
 
       for (const pub of pubs) {
         const commName = getCommitteeNames(pub) || "UK Parliament Committee";
@@ -1128,17 +1192,22 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v17] uk pubs error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v18] uk pubs error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
-  // 3b. OPRED GOV.UK Search + Content API filings (Cambo PDF, EIA notices, decommissioning, CCS)
+  // 3b. OPRED GOV.UK Search + Atom + Content API filings (Cambo PDF, EIA notices, decommissioning, CCS)
+  let opredFetchedCount = 0;
   try {
-    const opredItems = await fetchOpredFilingsForReports();
+    const opredItems = await fetchOpredFilingsForReports({
+      backfillMode,
+      fromDate,
+    });
+    opredFetchedCount = opredItems.length;
     reportItems.push(...opredItems);
   } catch (err) {
     console.error(
-      `[syncer-v17] opred fetch error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v18] opred fetch error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1152,7 +1221,7 @@ async function fetchRefinedFeeds({
         "User-Agent": "Mozilla/5.0 (compatible; EnergyEditorialHub/1.0)",
       },
     });
-    console.log(`[syncer-v17] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
+    console.log(`[syncer-v18] desnz atom status=${desnzRes.status} ok=${desnzRes.ok}`);
 
     if (desnzRes.ok) {
       const xml = await desnzRes.text();
@@ -1228,7 +1297,7 @@ async function fetchRefinedFeeds({
     }
   } catch (err) {
     console.error(
-      `[syncer-v17] desnz error=${err instanceof Error ? err.message : String(err)}`
+      `[syncer-v18] desnz error=${err instanceof Error ? err.message : String(err)}`
     );
   }
 
@@ -1243,7 +1312,7 @@ async function fetchRefinedFeeds({
           },
         });
         console.log(
-          `[syncer-v17] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
+          `[syncer-v18] scotparl scrape url=${pageCfg.url} status=${r.status} ok=${r.ok}`
         );
         if (r.ok) {
           const html = await r.text();
@@ -1252,7 +1321,7 @@ async function fetchRefinedFeeds({
         }
       } catch (err) {
         console.error(
-          `[syncer-v17] scotparl error=${err instanceof Error ? err.message : String(err)}`
+          `[syncer-v18] scotparl error=${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
@@ -1273,7 +1342,7 @@ async function fetchRefinedFeeds({
     return true;
   });
 
-  return { radarItems: dedupedRadar, reportItems };
+  return { radarItems: dedupedRadar, reportItems, opredFetchedCount };
 }
 
 async function shouldRunScotParlScrape(env, forceScrape) {
@@ -1377,7 +1446,7 @@ async function syncFeedsToD1(env, options = {}) {
   const runScotScrape =
     backfillMode ||
     (await shouldRunScotParlScrape(env, Boolean(options.forceScotScrape)));
-  const { radarItems, reportItems } = await fetchRefinedFeeds({
+  const { radarItems, reportItems, opredFetchedCount } = await fetchRefinedFeeds({
     includeScotParl: runScotScrape,
     fromDateOverride: effectiveFromDate,
     backfillMode,
@@ -1386,13 +1455,14 @@ async function syncFeedsToD1(env, options = {}) {
   if (!env?.DB) {
     return {
       d1Connected: false,
-      mode: "v17-backfill-dec1",
+      mode: "v18-opred-fixed-and-backfill",
       backfillDec1: backfillMode,
       fromDate: effectiveFromDate,
       scotParlScrapeRan: runScotScrape,
       radarFetched: radarItems.length,
       radarInsertedNew: 0,
-      reportsFetched: reportItems.length,
+      opredFetched: opredFetchedCount,
+    reportsFetched: reportItems.length,
       reportsInsertedNew: 0,
     };
   }
@@ -1444,17 +1514,18 @@ async function syncFeedsToD1(env, options = {}) {
   await env.DB.batch(stmts);
 
   console.log(
-    `[syncer-v17] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
+    `[syncer-v18] finished radarFetched=${radarItems.length} radarInsertedNew=${radarInsertedNew} reportsFetched=${reportItems.length} reportsInsertedNew=${reportsInsertedNew} scotScrape=${runScotScrape}`
   );
 
   return {
     d1Connected: true,
-    mode: "v17-backfill-dec1",
+    mode: "v18-opred-fixed-and-backfill",
     backfillDec1: backfillMode,
     fromDate: effectiveFromDate,
     scotParlScrapeRan: runScotScrape,
     radarFetched: radarItems.length,
     radarInsertedNew,
+    opredFetched: opredFetchedCount,
     reportsFetched: reportItems.length,
     reportsInsertedNew,
   };
@@ -1465,7 +1536,7 @@ export default {
     const utcHour = new Date(controller.scheduledTime).getUTCHours();
     const isTwoAmScrapeWindow = utcHour === 2;
     console.log(
-      `[syncer-v17] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
+      `[syncer-v18] cron triggered cron=${controller.cron} utcHour=${utcHour} twoAmScrape=${isTwoAmScrapeWindow}`
     );
     ctx.waitUntil(syncFeedsToD1(env, { forceScotScrape: isTwoAmScrapeWindow }));
   },

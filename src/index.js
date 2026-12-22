@@ -1,3 +1,5 @@
+const ESNZ_COMMITTEE_ID = 664;
+
 const ALLOWED_REPORT_DOC_TYPES = new Set([
   "policy paper",
   "report",
@@ -577,6 +579,100 @@ function isAllowedReportDocType(docType, title, summary, link) {
   );
 }
 
+function mapCommitteePublicationToReport(pub, fallbackCommitteeName, todayIso) {
+  const commName = getCommitteeNames(pub) || fallbackCommitteeName;
+  const pubTitle = decodeHtmlText(pub?.description || pub?.title || "");
+  const pubType = pub?.publicationType?.name || pub?.type?.name || "Committee Publication";
+  const pubUrl = pub?.id
+    ? `https://committees.parliament.uk/publications/${pub.id}/documents/`
+    : "https://committees.parliament.uk/publications/";
+
+  if (!pubTitle) return null;
+
+  const combined = `${commName} ${pubTitle} ${pubType}`;
+  const matchedKeywords = getMatchedKeywords(combined);
+  const rel = evaluateStrictRelevance(commName, combined, matchedKeywords);
+  if (
+    !isAllowedReportDocType(pubType, pubTitle, pubType, pubUrl) ||
+    !rel.isRelevant ||
+    !rel.beatCategory
+  ) {
+    return null;
+  }
+
+  const publishedIso = String(
+    pub?.publicationStartDate || pub?.publishedDate || pub?.createdDate || todayIso
+  ).slice(0, 10);
+
+  return {
+    id: `uk-pub-${pub.id ?? `${publishedIso}-${pubTitle.slice(0, 24)}`}`,
+    title: `${commName}: ${pubTitle}`,
+    source: "UK Parliament Committee",
+    region: "UK",
+    parliament: "UK_PARL",
+    category: rel.beatCategory,
+    publishedIso,
+    summary: `${pubType}.`,
+    url: pubUrl,
+    docType: pubType,
+    committeeOrBody: commName,
+    isCorrespondence: 0,
+    isExcludedNoise: 0,
+    matchedKeywords: getSubstantiveKeywords(matchedKeywords).join(", "),
+  };
+}
+
+async function fetchEsnzCommitteePublications({
+  take = 50,
+  fromDate = null,
+  backfillMode = false,
+  todayIso = new Date().toISOString().slice(0, 10),
+  timeoutMs = 6000,
+} = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const params = new URLSearchParams({
+      CommitteeId: String(ESNZ_COMMITTEE_ID),
+      take: String(take),
+    });
+    const res = await fetch(
+      `https://committees-api.parliament.uk/api/Publications?${params.toString()}`,
+      {
+        signal: controller.signal,
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "EnergyEditorialHub/1.0",
+        },
+      }
+    );
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    const pubs = Array.isArray(data?.items) ? data.items : [];
+    const out = [];
+
+    for (const pub of pubs) {
+      const mapped = mapCommitteePublicationToReport(
+        pub,
+        "Energy Security and Net Zero Committee",
+        todayIso
+      );
+      if (!mapped) continue;
+      if (backfillMode && fromDate && mapped.publishedIso < fromDate) continue;
+      out.push(mapped);
+    }
+    return out;
+  } catch (err) {
+    console.error(
+      `[syncer-v1] esnz 664 pubs error=${err instanceof Error ? err.message : String(err)}`
+    );
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function normalizeTopicKey(text) {
   return (text || "")
     .toLowerCase()
@@ -1118,44 +1214,28 @@ async function fetchRefinedFeeds({
     if (pubRes.ok) {
       const pubData = await pubRes.json();
       for (const pub of Array.isArray(pubData?.items) ? pubData.items : []) {
-        const commName = getCommitteeNames(pub) || "UK Parliament Committee";
-        const pubTitle = pub?.description || pub?.title || "";
-        const pubType = pub?.publicationType?.name || pub?.type?.name || "Committee Publication";
-        const combined = `${commName} ${pubTitle} ${pubType}`;
-        const pubUrl = pub?.id
-          ? `https://committees.parliament.uk/publications/${pub.id}/documents/`
-          : "https://committees.parliament.uk/publications/";
-        if (!pubTitle) continue;
-        const matchedKeywords = getMatchedKeywords(combined);
-        const rel = evaluateStrictRelevance(commName, combined, matchedKeywords);
-        if (!isAllowedReportDocType(pubType, pubTitle, pubType, pubUrl) || !rel.isRelevant || !rel.beatCategory) {
-          continue;
-        }
-        const publishedIso = String(
-          pub?.publicationStartDate || pub?.publishedDate || pub?.createdDate || todayIso
-        ).slice(0, 10);
-        if (backfillMode && publishedIso < fromDate) continue;
-
-        reportItems.push({
-          id: `uk-pub-${pub.id ?? `${publishedIso}-${reportItems.length}`}`,
-          title: `${commName}: ${pubTitle}`,
-          source: "UK Parliament Committee",
-          region: "UK",
-          parliament: "UK_PARL",
-          category: rel.beatCategory,
-          publishedIso,
-          summary: `${pubType}.`,
-          url: pubUrl,
-          docType: pubType,
-          committeeOrBody: commName,
-          isCorrespondence: 0,
-          isExcludedNoise: 0,
-          matchedKeywords: getSubstantiveKeywords(matchedKeywords).join(", "),
-        });
+        const mapped = mapCommitteePublicationToReport(pub, "UK Parliament Committee", todayIso);
+        if (!mapped) continue;
+        if (backfillMode && mapped.publishedIso < fromDate) continue;
+        reportItems.push(mapped);
       }
     }
   } catch (err) {
     console.error(`[syncer-v1] uk pubs error=${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const seenReportUrls = new Set(reportItems.map((r) => r.url));
+  const esnzPubs = await fetchEsnzCommitteePublications({
+    take: backfillMode ? 100 : 40,
+    fromDate,
+    backfillMode,
+    todayIso,
+  });
+  for (const rep of esnzPubs) {
+    if (!seenReportUrls.has(rep.url)) {
+      seenReportUrls.add(rep.url);
+      reportItems.push(rep);
+    }
   }
 
   let opredFetchedCount = 0;
@@ -1202,11 +1282,20 @@ async function fetchRefinedFeeds({
     return true;
   });
 
-  const cleanReports = reportItems.filter(
-    (rep) => !isExcludedTopic(`${rep.title} ${rep.summary} ${rep.committeeOrBody || ""}`)
-  );
+  const finalReportUrls = new Set();
+  const cleanReports = reportItems.filter((rep) => {
+    if (isExcludedTopic(`${rep.title} ${rep.summary} ${rep.committeeOrBody || ""}`)) return false;
+    if (rep.url && finalReportUrls.has(rep.url)) return false;
+    if (rep.url) finalReportUrls.add(rep.url);
+    return true;
+  });
 
-  return { radarItems: dedupedRadar, reportItems: cleanReports, opredFetchedCount };
+  return {
+    radarItems: dedupedRadar,
+    reportItems: cleanReports,
+    opredFetchedCount,
+    esnzFetchedCount: esnzPubs.length,
+  };
 }
 
 async function shouldRunScotParlScrape(env, forceScrape) {
@@ -1429,6 +1518,7 @@ async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null
   });
 
   if (res.status === 403 || res.status === 429) {
+    console.warn(`[syncer-v1] WP REST returned ${res.status}; switching to RSS fallback`);
     const fallback = await fetchEnergyVoiceRssFallback({ limit: safePerPage });
     return {
       page: safePage,
@@ -1552,8 +1642,7 @@ async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterI
     };
   }
   const insertedOrUpdated = await upsertEvArticlesToD1(env.DB, batch.articles);
-  const statusLabel =
-    batch.articles.length > 0 ? batch.sourceMode || "ok" : "empty";
+  const statusLabel = batch.articles.length > 0 ? batch.sourceMode || "ok" : "empty";
   await env.DB.prepare(
     `INSERT INTO feed_sync_state (feed_key, last_synced_at, item_count, status)
      VALUES ('ev_articles', datetime('now'), ?, ?)
@@ -1579,11 +1668,12 @@ async function syncFeedsToD1(env, options = {}) {
     : null;
   const runScotScrape =
     backfillMode || (await shouldRunScotParlScrape(env, Boolean(options.forceScotScrape)));
-  const { radarItems, reportItems, opredFetchedCount } = await fetchRefinedFeeds({
-    includeScotParl: runScotScrape,
-    fromDateOverride: effectiveFromDate,
-    backfillMode,
-  });
+  const { radarItems, reportItems, opredFetchedCount, esnzFetchedCount } =
+    await fetchRefinedFeeds({
+      includeScotParl: runScotScrape,
+      fromDateOverride: effectiveFromDate,
+      backfillMode,
+    });
 
   if (!env?.DB) {
     return {
@@ -1592,6 +1682,7 @@ async function syncFeedsToD1(env, options = {}) {
       radarFetched: radarItems.length,
       reportsFetched: reportItems.length,
       opredFetched: opredFetchedCount,
+      esnzFetched: esnzFetchedCount,
     };
   }
 
@@ -1633,9 +1724,7 @@ async function syncFeedsToD1(env, options = {}) {
     const errMsg = err instanceof Error ? err.message : String(err);
     console.error(`[syncer-v1] ev_articles sync error=${errMsg}`);
     try {
-      await env.DB.prepare(syncSql)
-        .bind("ev_articles", 0, `error:${errMsg.slice(0, 48)}`)
-        .run();
+      await env.DB.prepare(syncSql).bind("ev_articles", 0, `error: ${errMsg.slice(0, 80)}`).run();
     } catch {
       // Ignore secondary logging error
     }
@@ -1649,6 +1738,7 @@ async function syncFeedsToD1(env, options = {}) {
     radarFetched: radarItems.length,
     radarInsertedNew,
     opredFetched: opredFetchedCount,
+    esnzFetched: esnzFetchedCount,
     reportsFetched: reportItems.length,
     reportsInsertedNew,
   };

@@ -1,5 +1,12 @@
 const ESNZ_COMMITTEE_ID = 664;
 
+const EV_BROWSER_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Accept-Language": "en-GB,en;q=0.9",
+  "Cache-Control": "no-cache",
+};
+
 const ALLOWED_REPORT_DOC_TYPES = new Set([
   "policy paper",
   "report",
@@ -1438,15 +1445,15 @@ function mapRssCategoryToBeat(categories, title, link) {
   return preferred || classifyBeatCategory(`${title} ${joined} ${link}`) || "News";
 }
 
-async function fetchEnergyVoiceRssFallback({ limit = 40, timeoutMs = 6000 } = {}) {
+async function fetchEnergyVoiceRssFallback({ limit = 40, timeoutMs = 8000 } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch("https://www.energyvoice.com/feed/", {
       signal: controller.signal,
       headers: {
-        Accept: "application/rss+xml, application/xml, text/xml, */*",
-        "User-Agent": "EnergyEditorialHub/1.0",
+        ...EV_BROWSER_HEADERS,
+        Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
       },
     });
     if (!res.ok) {
@@ -1514,7 +1521,10 @@ async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null
   }
 
   const res = await fetch(`https://www.energyvoice.com/wp-json/wp/v2/posts?${params.toString()}`, {
-    headers: { Accept: "application/json", "User-Agent": "EnergyEditorialHub/1.0" },
+    headers: {
+      ...EV_BROWSER_HEADERS,
+      Accept: "application/json, text/plain, */*",
+    },
   });
 
   if (res.status === 403 || res.status === 429) {

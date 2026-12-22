@@ -1,11 +1,17 @@
 const ESNZ_COMMITTEE_ID = 664;
 
-const EV_BROWSER_HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+// Identify the syncer honestly. Do not spoof a browser or bypass upstream access controls.
+const EV_REQUEST_HEADERS = {
+  "User-Agent": "EditorialFeedSyncer/1.1 (Energy Voice editorial metadata)",
   "Accept-Language": "en-GB,en;q=0.9",
-  "Cache-Control": "no-cache",
 };
+const EV_WP_ENDPOINT = "https://www.energyvoice.com/wp-json/wp/v2/posts";
+const EV_WP_PROBE_FIELDS = "id,date_gmt,modified_gmt,link,title,status";
+const EV_WP_SYNC_FIELDS =
+  "id,date,date_gmt,modified_gmt,status,link,url,title,excerpt,author_name,featured_image_url,yoast_head_json";
+const EV_WP_PROBE_VERSION = "ev-rest-probe-2026-12-22";
+const EV_WP_TIMEOUT_MS = 8000;
+const EV_WP_MAX_BYTES = 2 * 1024 * 1024;
 
 const ALLOWED_REPORT_DOC_TYPES = new Set([
   "policy paper",
@@ -1463,15 +1469,18 @@ async function fetchEnergyVoiceAtomFallback({ limit = 40, timeoutMs = 8000 } = {
     const res = await fetch("https://www.energyvoice.com/feed/atom/", {
       signal: controller.signal,
       headers: {
-        ...EV_BROWSER_HEADERS,
+        ...EV_REQUEST_HEADERS,
         Accept: "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
       },
     });
-    if (!res.ok) {
-      throw new Error(`Atom fallback status=${res.status}`);
+    if (!res.ok || res.headers.get("cf-mitigated")?.toLowerCase() === "challenge") {
+      const error = new Error(`Atom fallback status=${res.status}`);
+      error.upstreamStatus = res.status;
+      throw error;
     }
 
     const xml = await res.text();
+    if (!/<feed\b/i.test(xml)) throw new Error("Atom fallback did not return a feed");
     const rawEntries = Array.from(xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)).slice(
       0,
       limit
@@ -1481,7 +1490,7 @@ async function fetchEnergyVoiceAtomFallback({ limit = 40, timeoutMs = 8000 } = {
 
     for (const m of rawEntries) {
       const entry = m[1] || "";
-      const safeUrl = extractAtomLink(entry);
+      const safeUrl = evPublishedArticleUrl(extractAtomLink(entry));
       const title = decodeHtmlText(entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]);
       if (!safeUrl || !title) continue;
 
@@ -1491,7 +1500,8 @@ async function fetchEnergyVoiceAtomFallback({ limit = 40, timeoutMs = 8000 } = {
           ""
       );
       const publishedAt = normalizeWpTimestamp(pubRaw);
-      const publishedIso = (publishedAt || new Date().toISOString()).slice(0, 10);
+      if (!publishedAt || !Number.isFinite(Date.parse(publishedAt))) continue;
+      const publishedIso = publishedAt.slice(0, 10);
       if (!oldestDate || publishedIso < oldestDate) oldestDate = publishedIso;
 
       const author =
@@ -1536,15 +1546,16 @@ async function fetchEnergyVoiceRssFallback({ limit = 40, timeoutMs = 8000 } = {}
     const res = await fetch("https://www.energyvoice.com/feed/", {
       signal: controller.signal,
       headers: {
-        ...EV_BROWSER_HEADERS,
+        ...EV_REQUEST_HEADERS,
         Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
       },
     });
-    if (!res.ok) {
+    if (!res.ok || res.headers.get("cf-mitigated")?.toLowerCase() === "challenge") {
       throw new Error(`RSS fallback status=${res.status}`);
     }
 
     const xml = await res.text();
+    if (!/<rss\b/i.test(xml)) throw new Error("RSS fallback did not return a feed");
     const rawItems = Array.from(xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)).slice(0, limit);
     const articles = [];
     let oldestDate = null;
@@ -1552,13 +1563,14 @@ async function fetchEnergyVoiceRssFallback({ limit = 40, timeoutMs = 8000 } = {}
     for (const m of rawItems) {
       const block = m[1] || "";
       const rawLink = decodeHtmlText(block.match(/<link>([\s\S]*?)<\/link>/i)?.[1]);
-      const safeUrl = sanitizeHttpsUrl(rawLink);
+      const safeUrl = evPublishedArticleUrl(rawLink);
       const title = decodeHtmlText(block.match(/<title>([\s\S]*?)<\/title>/i)?.[1]);
       if (!safeUrl || !title) continue;
 
       const pubDateRaw = decodeHtmlText(block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1]);
       const publishedAt = normalizeWpTimestamp(pubDateRaw);
-      const publishedIso = (publishedAt || new Date().toISOString()).slice(0, 10);
+      if (!publishedAt || !Number.isFinite(Date.parse(publishedAt))) continue;
+      const publishedIso = publishedAt.slice(0, 10);
       if (!oldestDate || publishedIso < oldestDate) oldestDate = publishedIso;
 
       const creator =
@@ -1596,6 +1608,8 @@ async function fetchEnergyVoiceFeedFallback({ limit = 40 } = {}) {
   try {
     return await fetchEnergyVoiceAtomFallback({ limit });
   } catch (atomErr) {
+    // Only a missing Atom endpoint justifies trying RSS, not an access denial or rate limit.
+    if (![404, 410].includes(atomErr?.upstreamStatus)) throw atomErr;
     console.warn(
       `[syncer-v1] Atom fallback failed (${atomErr instanceof Error ? atomErr.message : String(atomErr)}); trying RSS`
     );
@@ -1603,77 +1617,248 @@ async function fetchEnergyVoiceFeedFallback({ limit = 40 } = {}) {
   }
 }
 
-async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null } = {}) {
+// Accept a date or a timestamp with an explicit offset. WordPress *_gmt values are UTC.
+function normalizeEvFilter(value) {
+  if (value == null || value === "") return null;
+  const raw = String(value).trim();
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T00:00:00Z` : raw;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(iso)) {
+    throw new Error("Use an ISO date (YYYY-MM-DD) or UTC timestamp (YYYY-MM-DDTHH:mm:ssZ)");
+  }
+  const day = iso.slice(0, 10);
+  const calendarDay = new Date(`${day}T00:00:00Z`);
+  const parsed = new Date(iso);
+  if (!Number.isFinite(calendarDay.getTime()) || calendarDay.toISOString().slice(0, 10) !== day ||
+      !Number.isFinite(parsed.getTime())) throw new Error("Invalid ISO date");
+  return parsed.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function normalizeEvGmt(value) {
+  if (typeof value !== "string" || !value || value.startsWith("0000-")) return null;
+  const raw = value.trim();
+  const withZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(raw) ? raw : `${raw}Z`;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(withZone)) return null;
+  const day = raw.slice(0, 10);
+  const calendarDay = new Date(`${day}T00:00:00Z`);
+  const parsed = new Date(withZone);
+  return Number.isFinite(parsed.getTime()) && Number.isFinite(calendarDay.getTime()) &&
+    calendarDay.toISOString().slice(0, 10) === day ? parsed.toISOString() : null;
+}
+
+function evPublishedArticleUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    if (url.protocol !== "https:" || url.username || url.password || url.port ||
+        !["www.energyvoice.com", "energyvoice.com"].includes(url.hostname)) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function buildEvWpUrl({ page = 1, perPage = 40, afterIso = null,
+  modifiedAfterIso = null, fields = EV_WP_SYNC_FIELDS } = {}) {
   const safePage = Math.max(1, Number.parseInt(String(page), 10) || 1);
   const safePerPage = Math.min(100, Math.max(1, Number.parseInt(String(perPage), 10) || 40));
-  const params = new URLSearchParams({
-    page: String(safePage),
-    per_page: String(safePerPage),
-    _fields: "id,date,date_gmt,link,url,title,excerpt,author_name,featured_image_url,yoast_head_json",
-  });
-  if (afterIso && /^\d{4}-\d{2}-\d{2}/.test(String(afterIso))) {
-    params.set("after", String(afterIso).includes("T") ? String(afterIso) : `${afterIso}T00:00:00Z`);
+  const params = new URLSearchParams({ page: String(safePage), per_page: String(safePerPage),
+    status: "publish", _fields: fields });
+  const after = normalizeEvFilter(afterIso);
+  const modifiedAfter = normalizeEvFilter(modifiedAfterIso);
+  if (after) params.set("after", after);
+  if (modifiedAfter) {
+    params.set("modified_after", modifiedAfter);
+    params.set("orderby", "modified");
+    params.set("order", "desc");
   }
+  return { url: `${EV_WP_ENDPOINT}?${params.toString()}`, page: safePage, perPage: safePerPage };
+}
 
-  const res = await fetch(`https://www.energyvoice.com/wp-json/wp/v2/posts?${params.toString()}`, {
-    headers: {
-      ...EV_BROWSER_HEADERS,
-      Accept: "application/json, text/plain, */*",
-    },
-  });
+// One bounded GET, with no redirect, retry, RSS request, credentials or database access.
+// The same implementation is used by the diagnostic and normal WP sync.
+async function requestEvWpJson(url) {
+  const details = {
+    upstreamUrl: url,
+    upstreamStatus: null,
+    contentType: null,
+    cfMitigated: null,
+    retryAfter: null,
+    totalPages: null,
+    returned: null,
+    elapsedMs: null,
+  };
+  const started = Date.now();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), EV_WP_TIMEOUT_MS);
+  const failure = (code, message) => {
+    const err = new Error(message);
+    err.code = code;
+    err.diagnostic = details;
+    return err;
+  };
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: { ...EV_REQUEST_HEADERS, Accept: "application/json" },
+      signal: controller.signal,
+      redirect: "manual",
+    });
+    details.upstreamStatus = response.status;
+    details.contentType = response.headers.get("Content-Type");
+    details.cfMitigated = response.headers.get("cf-mitigated");
+    details.retryAfter = response.headers.get("Retry-After");
+    const pages = response.headers.get("X-WP-TotalPages");
+    details.totalPages = pages != null && /^\d+$/.test(pages) ? Number(pages) : null;
+    if (details.cfMitigated?.toLowerCase() === "challenge" || [401, 403].includes(response.status)) {
+      await response.body?.cancel();
+      throw failure("access_denied", `WP REST access denied (HTTP ${response.status}); no fallback attempted`);
+    }
+    if (response.status === 429) {
+      await response.body?.cancel();
+      throw failure("rate_limited", "WP REST rate limited (HTTP 429); no fallback attempted");
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw failure("http_error", `WP REST HTTP ${response.status}`);
+    }
+    if (!/(?:application\/(?:[\w.+-]+\+)?json|text\/json)(?:[;\s]|$)/i.test(details.contentType || "")) {
+      await response.body?.cancel();
+      throw failure("unexpected_content_type", "WP REST returned non-JSON content; not imported");
+    }
+    const bytes = Number(response.headers.get("Content-Length") || 0);
+    if (bytes > EV_WP_MAX_BYTES) {
+      await response.body?.cancel();
+      throw failure("response_too_large", "WP REST response exceeded the 2 MiB limit");
+    }
+    const reader = response.body?.getReader();
+    if (!reader) throw failure("invalid_json", "WP REST response was empty");
+    let received = 0;
+    const decoder = new TextDecoder();
+    let json = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        if (received > EV_WP_MAX_BYTES) {
+          await reader.cancel();
+          throw failure("response_too_large", "WP REST response exceeded the 2 MiB limit");
+        }
+        json += decoder.decode(value, { stream: true });
+      }
+      json += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
+    let posts;
+    try { posts = JSON.parse(json); }
+    catch { throw failure("invalid_json", "WP REST returned invalid JSON"); }
+    if (!Array.isArray(posts)) throw failure("unexpected_response", "WP REST did not return a post array");
+    details.returned = posts.length;
+    return { posts, details };
+  } catch (error) {
+    if (error?.diagnostic) throw error;
+    if (controller.signal.aborted) throw failure("timeout", "WP REST request timed out");
+    throw failure("network_error", "WP REST request failed before a valid response was received");
+  } finally {
+    clearTimeout(timeout);
+    details.elapsedMs = Date.now() - started;
+  }
+}
 
-  if (res.status === 403 || res.status === 429) {
-    console.warn(`[syncer-v1] WP REST returned ${res.status}; switching to feed fallback`);
-    const fallback = await fetchEnergyVoiceFeedFallback({ limit: safePerPage });
+function mapEvWpPost(post) {
+  if (!post || post.status !== "publish" || !Number.isInteger(post.id) || post.id <= 0) return null;
+  const url = evPublishedArticleUrl(post.link);
+  const title = decodeHtmlText(typeof post?.title?.rendered === "string" ? post.title.rendered : "");
+  const publishedAt = normalizeEvGmt(post.date_gmt);
+  const modifiedAt = normalizeEvGmt(post.modified_gmt);
+  if (!url || !title || !publishedAt) return null;
+  const toText = (value) => typeof value === "string" ? value : "";
+  const cleanPost = {
+    ...post,
+    excerpt: { rendered: toText(post?.excerpt?.rendered) },
+  };
+  return {
+    wpId: post.id,
+    url, title, publishedIso: publishedAt.slice(0, 10), publishedAt, modifiedAt,
+    excerpt: decodeHtmlText(cleanPost.excerpt.rendered).slice(0, 400),
+    authorName: decodeHtmlText(toText(post?.author_name) || toText(post?.yoast_head_json?.author)) || null,
+    category: mapWpArticleSectionToBeat(cleanPost),
+    thumbnailUrl: sanitizeHttpsUrl(extractThumbnailFromWpPost(post)),
+    source: "Energy Voice",
+  };
+}
+
+// Diagnostic is available at /backfill-ev/probe and, on this version only, /backfill-ev?dryRun=1.
+// Both must be covered by the deployment's existing Cloudflare Access policy. Never touches D1.
+// Default profile mirrors the successful 3-record browser test; sync profile checks the
+// richer payload actually used by the writer, still with no writes or fallback.
+async function probeEvWpApi({ profile = "light", modifiedAfterIso = null } = {}) {
+  const after = normalizeEvFilter(modifiedAfterIso);
+  const url = profile === "light" && !after
+    ? `${EV_WP_ENDPOINT}?per_page=3&_fields=${EV_WP_PROBE_FIELDS}`
+    : buildEvWpUrl({ perPage: 3, modifiedAfterIso: after,
+        fields: profile === "light" ? EV_WP_PROBE_FIELDS : EV_WP_SYNC_FIELDS }).url;
+  try {
+    const { posts, details } = await requestEvWpJson(url);
+    const articles = posts.map(mapEvWpPost).filter(Boolean);
     return {
-      page: safePage,
-      perPage: safePerPage,
-      totalPages: 1,
-      oldestDate: fallback.oldestDate,
-      articles: fallback.articles,
-      sourceMode: fallback.via,
+      ok: posts.length === 0 || articles.length === posts.length,
+      dryRun: true,
+      probeVersion: EV_WP_PROBE_VERSION,
+      profile,
+      d1Writes: 0,
+      fallbackAttempted: false,
+      ...details,
+      accepted: articles.length,
+      rejected: posts.length - articles.length,
+      ...(posts.length !== articles.length ? {
+        errorCode: "invalid_post",
+        error: "Response contains invalid or non-published rows; do not import until investigated",
+      } : {}),
+      sample: articles.slice(0, 3).map(({ wpId, title, url, publishedAt, modifiedAt }) =>
+        ({ id: wpId, title, url, publishedAt, modifiedAt })),
+    };
+  } catch (error) {
+    return {
+      ok: false, dryRun: true, probeVersion: EV_WP_PROBE_VERSION,
+      profile, d1Writes: 0, fallbackAttempted: false,
+      ...error.diagnostic,
+      errorCode: error.code || "unexpected_error",
+      error: error.message,
     };
   }
+}
 
-  if (!res.ok) throw new Error(`WP REST status=${res.status}`);
-
-  const totalPagesHeader = res.headers.get("X-WP-TotalPages");
-  const totalPages = totalPagesHeader ? Number.parseInt(totalPagesHeader, 10) || null : null;
-  const payload = await res.json();
-  const posts = Array.isArray(payload) ? payload : [];
-
-  const articles = [];
-  let oldestDate = null;
-  for (const post of posts) {
-    const safeUrl = sanitizeHttpsUrl(String(post?.link || post?.url || ""));
-    const title = decodeHtmlText(post?.title?.rendered || "");
-    if (!safeUrl || !title) continue;
-    const rawTimestamp = String(
-      post?.date_gmt || post?.yoast_head_json?.article_published_time || post?.date || ""
-    );
-    const publishedAt = normalizeWpTimestamp(rawTimestamp);
-    const publishedIso = (publishedAt || rawTimestamp || new Date().toISOString()).slice(0, 10);
-    if (!oldestDate || publishedIso < oldestDate) oldestDate = publishedIso;
-    articles.push({
-      url: safeUrl,
-      title,
-      publishedIso,
-      publishedAt,
-      excerpt: decodeHtmlText(post?.excerpt?.rendered || "").slice(0, 400),
-      authorName: decodeHtmlText(post?.author_name || post?.yoast_head_json?.author || "") || null,
-      category: mapWpArticleSectionToBeat(post),
-      thumbnailUrl: sanitizeHttpsUrl(extractThumbnailFromWpPost(post)),
-      source: "Energy Voice",
-    });
+async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null, modifiedAfterIso = null } = {}) {
+  const query = buildEvWpUrl({ page, perPage, afterIso, modifiedAfterIso });
+  let response;
+  try {
+    response = await requestEvWpJson(query.url);
+  } catch (error) {
+    // If the API is explicitly missing (not blocked), retain the existing feed fallback
+    // for a normal recent sync only. Do not use it for backfills or modification queries.
+    if (error.code === "http_error" && [404, 410].includes(error.diagnostic?.upstreamStatus) &&
+        !afterIso && !modifiedAfterIso && query.page === 1) {
+      const fallback = await fetchEnergyVoiceFeedFallback({ limit: query.perPage });
+      return { page: query.page, perPage: query.perPage, totalPages: 1,
+        oldestDate: fallback.oldestDate, articles: fallback.articles,
+        sourceMode: fallback.via, diagnostic: error.diagnostic };
+    }
+    throw error;
   }
-  return {
-    page: safePage,
-    perPage: safePerPage,
-    totalPages,
-    oldestDate,
-    articles,
-    sourceMode: "wp-rest",
-  };
+  const articles = response.posts.map(mapEvWpPost).filter(Boolean);
+  // A non-empty list with invalid/non-published records is a schema/security failure,
+  // not a successful empty sync; do not write a partial or untrusted batch.
+  if (articles.length !== response.posts.length) {
+    const error = new Error("WP REST returned a non-published or invalid post; batch not imported");
+    error.code = "invalid_post";
+    error.diagnostic = response.details;
+    throw error;
+  }
+  const oldestDate = articles.reduce((oldest, item) =>
+    !oldest || item.publishedIso < oldest ? item.publishedIso : oldest, null);
+  return { page: query.page, perPage: query.perPage, totalPages: response.details.totalPages,
+    oldestDate, articles, sourceMode: "wp-rest", diagnostic: response.details };
 }
 
 async function upsertEvArticlesToD1(db, articles) {
@@ -1688,6 +1873,9 @@ async function upsertEvArticlesToD1(db, articles) {
             category, source, updated_at, thumbnail_url, author_name
           ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
           ON CONFLICT(url) DO UPDATE SET
+            title = excluded.title,
+            published_iso = excluded.published_iso,
+            excerpt = COALESCE(NULLIF(excluded.excerpt, ''), ev_articles.excerpt),
             published_at = COALESCE(excluded.published_at, ev_articles.published_at),
             category = COALESCE(excluded.category, ev_articles.category),
             thumbnail_url = COALESCE(excluded.thumbnail_url, ev_articles.thumbnail_url),
@@ -1706,7 +1894,9 @@ async function upsertEvArticlesToD1(db, articles) {
           art.authorName
         )
         .run();
-    } catch {
+    } catch (error) {
+      // Only fall back for the documented legacy schema, never for a write/quota error.
+      if (!/no column named published_at|no such column: (?:ev_articles\.)?published_at/i.test(String(error?.message || error))) throw error;
       res = await db
         .prepare(
           `INSERT INTO ev_articles (
@@ -1714,6 +1904,9 @@ async function upsertEvArticlesToD1(db, articles) {
             category, source, updated_at, thumbnail_url, author_name
           ) VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
           ON CONFLICT(url) DO UPDATE SET
+            title = excluded.title,
+            published_iso = excluded.published_iso,
+            excerpt = COALESCE(NULLIF(excluded.excerpt, ''), ev_articles.excerpt),
             category = COALESCE(excluded.category, ev_articles.category),
             thumbnail_url = COALESCE(excluded.thumbnail_url, ev_articles.thumbnail_url),
             author_name = COALESCE(excluded.author_name, ev_articles.author_name),
@@ -1736,14 +1929,17 @@ async function upsertEvArticlesToD1(db, articles) {
   return insertedCount;
 }
 
-async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterIso = null } = {}) {
-  const batch = await fetchEnergyVoiceWpPosts({ page, perPage, afterIso });
+async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterIso = null, modifiedAfterIso = null } = {}) {
+  const batch = await fetchEnergyVoiceWpPosts({ page, perPage, afterIso, modifiedAfterIso });
   if (!env?.DB) {
     return {
       d1Connected: false,
       sourceMode: batch.sourceMode || "wp-rest",
       fetched: batch.articles.length,
       insertedOrUpdated: 0,
+      page: batch.page,
+      totalPages: batch.totalPages,
+      diagnostic: batch.diagnostic,
     };
   }
   const insertedOrUpdated = await upsertEvArticlesToD1(env.DB, batch.articles);
@@ -1763,6 +1959,9 @@ async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterI
     sourceMode: batch.sourceMode || "wp-rest",
     fetched: batch.articles.length,
     insertedOrUpdated,
+    page: batch.page,
+    totalPages: batch.totalPages,
+    diagnostic: batch.diagnostic,
   };
 }
 
@@ -1827,6 +2026,8 @@ async function syncFeedsToD1(env, options = {}) {
     });
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
+    evArticlesSync = { ...evArticlesSync, error: errMsg, errorCode: err.code || "sync_error",
+      diagnostic: err.diagnostic || null };
     console.error(`[syncer-v1] ev_articles sync error=${errMsg}`);
     try {
       await env.DB.prepare(syncSql).bind("ev_articles", 0, `error: ${errMsg.slice(0, 80)}`).run();
@@ -1872,12 +2073,47 @@ export default {
           headers: { "Content-Type": "application/json" },
         });
       }
-      if (url.pathname === "/backfill-ev") {
-        const result = await syncEnergyVoiceArticlesToD1(env, {
-          page: Number.parseInt(url.searchParams.get("page") || "1", 10) || 1,
-          perPage: Number.parseInt(url.searchParams.get("perPage") || "40", 10) || 40,
-          afterIso: url.searchParams.get("after") || "2024-12-21",
+      if (url.pathname === "/backfill-ev" || url.pathname === "/backfill-ev/probe") {
+        const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body, null, 2), {
+          status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
         });
+        const probePath = url.pathname === "/backfill-ev/probe";
+        const isDryRun = probePath || url.searchParams.has("dryRun");
+        const profile = url.searchParams.get("profile") || "light";
+        if ((url.searchParams.has("dryRun") && url.searchParams.get("dryRun") !== "1") ||
+            (url.searchParams.has("profile") && !isDryRun) ||
+            (isDryRun && !["light", "sync"].includes(profile))) {
+          return jsonResponse({ ok: false, error: "Use dryRun=1, optionally with profile=light or profile=sync" }, 400);
+        }
+        if (isDryRun && request.method !== "GET") {
+          return jsonResponse({ ok: false, error: "Probe requires GET" }, 405);
+        }
+        if (isDryRun && url.searchParams.has("after")) {
+          return jsonResponse({ ok: false, error: "Probe tests the latest posts or modifiedAfter; after is for imports only" }, 400);
+        }
+        let afterIso, modifiedAfterIso;
+        try {
+          modifiedAfterIso = normalizeEvFilter(url.searchParams.get("modifiedAfter"));
+          afterIso = normalizeEvFilter(url.searchParams.get("after") ||
+            (modifiedAfterIso ? null : "2024-12-21"));
+        } catch (err) {
+          return jsonResponse({ ok: false, error: err.message }, 400);
+        }
+        if (isDryRun) {
+          const result = await probeEvWpApi({ profile, modifiedAfterIso });
+          return jsonResponse(result, result.ok ? 200 : 502);
+        }
+        let result;
+        try {
+          result = await syncEnergyVoiceArticlesToD1(env, {
+            page: Number.parseInt(url.searchParams.get("page") || "1", 10) || 1,
+            perPage: Number.parseInt(url.searchParams.get("perPage") || "40", 10) || 40,
+            afterIso, modifiedAfterIso,
+          });
+        } catch (err) {
+          return jsonResponse({ ok: false, error: err.message, errorCode: err.code || "sync_error",
+            diagnostic: err.diagnostic || null }, 502);
+        }
         return new Response(JSON.stringify(result, null, 2), {
           status: 200,
           headers: { "Content-Type": "application/json" },

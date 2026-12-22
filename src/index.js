@@ -1333,6 +1333,85 @@ function normalizeWpTimestamp(raw) {
   return parsed.toISOString();
 }
 
+function extractRssThumbnail(block) {
+  const mediaMatch =
+    block.match(/<media:(?:content|thumbnail)[^>]+url=["']([^"']+)["']/i) ||
+    block.match(/<enclosure[^>]+url=["']([^"']+)["'][^>]*type=["']image\//i);
+  return sanitizeHttpsUrl(mediaMatch?.[1] || null);
+}
+
+function mapRssCategoryToBeat(categories, title, link) {
+  const joined = categories.join(" ");
+  if (/\/podcast\//i.test(link) || /\bpodcast\b/i.test(joined) || /\bpodcast\b/i.test(title)) {
+    return "Podcast";
+  }
+  const preferred = categories.find((c) => !/^all news$/i.test(c));
+  return preferred || classifyBeatCategory(`${title} ${joined} ${link}`) || "News";
+}
+
+async function fetchEnergyVoiceRssFallback({ limit = 40, timeoutMs = 6000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch("https://www.energyvoice.com/feed/", {
+      signal: controller.signal,
+      headers: {
+        Accept: "application/rss+xml, application/xml, text/xml, */*",
+        "User-Agent": "EnergyEditorialHub/1.0",
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`RSS fallback status=${res.status}`);
+    }
+
+    const xml = await res.text();
+    const rawItems = Array.from(xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)).slice(0, limit);
+    const articles = [];
+    let oldestDate = null;
+
+    for (const m of rawItems) {
+      const block = m[1] || "";
+      const rawLink = decodeHtmlText(block.match(/<link>([\s\S]*?)<\/link>/i)?.[1]);
+      const safeUrl = sanitizeHttpsUrl(rawLink);
+      const title = decodeHtmlText(block.match(/<title>([\s\S]*?)<\/title>/i)?.[1]);
+      if (!safeUrl || !title) continue;
+
+      const pubDateRaw = decodeHtmlText(block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1]);
+      const publishedAt = normalizeWpTimestamp(pubDateRaw);
+      const publishedIso = (publishedAt || new Date().toISOString()).slice(0, 10);
+      if (!oldestDate || publishedIso < oldestDate) oldestDate = publishedIso;
+
+      const creator =
+        decodeHtmlText(block.match(/<dc:creator>([\s\S]*?)<\/dc:creator>/i)?.[1]) || null;
+      const description = decodeHtmlText(
+        block.match(/<description>([\s\S]*?)<\/description>/i)?.[1]
+      ).slice(0, 400);
+
+      const categories = Array.from(
+        block.matchAll(/<category[^>]*>([\s\S]*?)<\/category>/gi)
+      )
+        .map((c) => decodeHtmlText(c[1] || ""))
+        .filter(Boolean);
+
+      articles.push({
+        url: safeUrl,
+        title,
+        publishedIso,
+        publishedAt,
+        excerpt: description,
+        authorName: creator,
+        category: mapRssCategoryToBeat(categories, title, safeUrl),
+        thumbnailUrl: extractRssThumbnail(block),
+        source: "Energy Voice",
+      });
+    }
+
+    return { articles, oldestDate, via: "rss-fallback" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null } = {}) {
   const safePage = Math.max(1, Number.parseInt(String(page), 10) || 1);
   const safePerPage = Math.min(100, Math.max(1, Number.parseInt(String(perPage), 10) || 40));
@@ -1348,6 +1427,19 @@ async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null
   const res = await fetch(`https://www.energyvoice.com/wp-json/wp/v2/posts?${params.toString()}`, {
     headers: { Accept: "application/json", "User-Agent": "EnergyEditorialHub/1.0" },
   });
+
+  if (res.status === 403 || res.status === 429) {
+    const fallback = await fetchEnergyVoiceRssFallback({ limit: safePerPage });
+    return {
+      page: safePage,
+      perPage: safePerPage,
+      totalPages: 1,
+      oldestDate: fallback.oldestDate,
+      articles: fallback.articles,
+      sourceMode: fallback.via,
+    };
+  }
+
   if (!res.ok) throw new Error(`WP REST status=${res.status}`);
 
   const totalPagesHeader = res.headers.get("X-WP-TotalPages");
@@ -1379,7 +1471,14 @@ async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null
       source: "Energy Voice",
     });
   }
-  return { page: safePage, perPage: safePerPage, totalPages, oldestDate, articles };
+  return {
+    page: safePage,
+    perPage: safePerPage,
+    totalPages,
+    oldestDate,
+    articles,
+    sourceMode: "wp-rest",
+  };
 }
 
 async function upsertEvArticlesToD1(db, articles) {
@@ -1445,9 +1544,16 @@ async function upsertEvArticlesToD1(db, articles) {
 async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterIso = null } = {}) {
   const batch = await fetchEnergyVoiceWpPosts({ page, perPage, afterIso });
   if (!env?.DB) {
-    return { d1Connected: false, fetched: batch.articles.length, insertedOrUpdated: 0 };
+    return {
+      d1Connected: false,
+      sourceMode: batch.sourceMode || "wp-rest",
+      fetched: batch.articles.length,
+      insertedOrUpdated: 0,
+    };
   }
   const insertedOrUpdated = await upsertEvArticlesToD1(env.DB, batch.articles);
+  const statusLabel =
+    batch.articles.length > 0 ? batch.sourceMode || "ok" : "empty";
   await env.DB.prepare(
     `INSERT INTO feed_sync_state (feed_key, last_synced_at, item_count, status)
      VALUES ('ev_articles', datetime('now'), ?, ?)
@@ -1456,9 +1562,14 @@ async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterI
        item_count = excluded.item_count,
        status = excluded.status`
   )
-    .bind(insertedOrUpdated, batch.articles.length > 0 ? "ok" : "empty")
+    .bind(insertedOrUpdated, statusLabel)
     .run();
-  return { d1Connected: true, fetched: batch.articles.length, insertedOrUpdated };
+  return {
+    d1Connected: true,
+    sourceMode: batch.sourceMode || "wp-rest",
+    fetched: batch.articles.length,
+    insertedOrUpdated,
+  };
 }
 
 async function syncFeedsToD1(env, options = {}) {
@@ -1511,7 +1622,7 @@ async function syncFeedsToD1(env, options = {}) {
   }
   await env.DB.batch(stmts);
 
-  let evArticlesSync = { fetched: 0, insertedOrUpdated: 0 };
+  let evArticlesSync = { fetched: 0, insertedOrUpdated: 0, sourceMode: "error" };
   try {
     evArticlesSync = await syncEnergyVoiceArticlesToD1(env, {
       page: 1,
@@ -1519,7 +1630,15 @@ async function syncFeedsToD1(env, options = {}) {
       afterIso: backfillMode ? "2024-12-21" : null,
     });
   } catch (err) {
-    console.error(`[syncer-v1] ev_articles sync error=${err instanceof Error ? err.message : String(err)}`);
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.error(`[syncer-v1] ev_articles sync error=${errMsg}`);
+    try {
+      await env.DB.prepare(syncSql)
+        .bind("ev_articles", 0, `error:${errMsg.slice(0, 48)}`)
+        .run();
+    } catch {
+      // Ignore secondary logging error
+    }
   }
 
   return {

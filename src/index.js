@@ -1445,355 +1445,60 @@ function mapRssCategoryToBeat(categories, title, link) {
   return preferred || classifyBeatCategory(`${title} ${joined} ${link}`) || "News";
 }
 
-async function fetchEnergyVoiceRssFallback({ limit = 40, timeoutMs = 8000 } = {}) {
+function extractAtomLink(entry) {
+  const altMatch = entry.match(
+    /<link[^>]+rel=["']alternate["'][^>]+href=["']([^"']+)["'][^>]*\/?>/i
+  );
+  if (altMatch?.[1]) return sanitizeHttpsUrl(decodeHtmlText(altMatch[1]));
+  const hrefMatch = entry.match(/<link[^>]+href=["']([^"']+)["'][^>]*\/?>/i);
+  if (hrefMatch?.[1]) return sanitizeHttpsUrl(decodeHtmlText(hrefMatch[1]));
+  const textMatch = entry.match(/<link[^>]*>([\s\S]*?)<\/link>/i);
+  return sanitizeHttpsUrl(decodeHtmlText(textMatch?.[1] || ""));
+}
+
+async function fetchEnergyVoiceAtomFallback({ limit = 40, timeoutMs = 8000 } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch("https://www.energyvoice.com/feed/", {
+    const res = await fetch("https://www.energyvoice.com/feed/atom/", {
       signal: controller.signal,
       headers: {
         ...EV_BROWSER_HEADERS,
-        Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        Accept: "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
       },
     });
     if (!res.ok) {
-      throw new Error(`RSS fallback status=${res.status}`);
+      throw new Error(`Atom fallback status=${res.status}`);
     }
 
     const xml = await res.text();
-    const rawItems = Array.from(xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)).slice(0, limit);
+    const rawEntries = Array.from(xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)).slice(
+      0,
+      limit
+    );
     const articles = [];
     let oldestDate = null;
 
-    for (const m of rawItems) {
-      const block = m[1] || "";
-      const rawLink = decodeHtmlText(block.match(/<link>([\s\S]*?)<\/link>/i)?.[1]);
-      const safeUrl = sanitizeHttpsUrl(rawLink);
-      const title = decodeHtmlText(block.match(/<title>([\s\S]*?)<\/title>/i)?.[1]);
+    for (const m of rawEntries) {
+      const entry = m[1] || "";
+      const safeUrl = extractAtomLink(entry);
+      const title = decodeHtmlText(entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]);
       if (!safeUrl || !title) continue;
 
-      const pubDateRaw = decodeHtmlText(block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1]);
-      const publishedAt = normalizeWpTimestamp(pubDateRaw);
+      const pubRaw = decodeHtmlText(
+        entry.match(/<published>([\s\S]*?)<\/published>/i)?.[1] ||
+          entry.match(/<updated>([\s\S]*?)<\/updated>/i)?.[1] ||
+          ""
+      );
+      const publishedAt = normalizeWpTimestamp(pubRaw);
       const publishedIso = (publishedAt || new Date().toISOString()).slice(0, 10);
       if (!oldestDate || publishedIso < oldestDate) oldestDate = publishedIso;
 
-      const creator =
-        decodeHtmlText(block.match(/<dc:creator>([\s\S]*?)<\/dc:creator>/i)?.[1]) || null;
-      const description = decodeHtmlText(
-        block.match(/<description>([\s\S]*?)<\/description>/i)?.[1]
-      ).slice(0, 400);
-
-      const categories = Array.from(
-        block.matchAll(/<category[^>]*>([\s\S]*?)<\/category>/gi)
-      )
-        .map((c) => decodeHtmlText(c[1] || ""))
-        .filter(Boolean);
-
-      articles.push({
-        url: safeUrl,
-        title,
-        publishedIso,
-        publishedAt,
-        excerpt: description,
-        authorName: creator,
-        category: mapRssCategoryToBeat(categories, title, safeUrl),
-        thumbnailUrl: extractRssThumbnail(block),
-        source: "Energy Voice",
-      });
-    }
-
-    return { articles, oldestDate, via: "rss-fallback" };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function fetchEnergyVoiceWpPosts({ page = 1, perPage = 40, afterIso = null } = {}) {
-  const safePage = Math.max(1, Number.parseInt(String(page), 10) || 1);
-  const safePerPage = Math.min(100, Math.max(1, Number.parseInt(String(perPage), 10) || 40));
-  const params = new URLSearchParams({
-    page: String(safePage),
-    per_page: String(safePerPage),
-    _fields: "id,date,date_gmt,link,url,title,excerpt,author_name,featured_image_url,yoast_head_json",
-  });
-  if (afterIso && /^\d{4}-\d{2}-\d{2}/.test(String(afterIso))) {
-    params.set("after", String(afterIso).includes("T") ? String(afterIso) : `${afterIso}T00:00:00Z`);
-  }
-
-  const res = await fetch(`https://www.energyvoice.com/wp-json/wp/v2/posts?${params.toString()}`, {
-    headers: {
-      ...EV_BROWSER_HEADERS,
-      Accept: "application/json, text/plain, */*",
-    },
-  });
-
-  if (res.status === 403 || res.status === 429) {
-    console.warn(`[syncer-v1] WP REST returned ${res.status}; switching to RSS fallback`);
-    const fallback = await fetchEnergyVoiceRssFallback({ limit: safePerPage });
-    return {
-      page: safePage,
-      perPage: safePerPage,
-      totalPages: 1,
-      oldestDate: fallback.oldestDate,
-      articles: fallback.articles,
-      sourceMode: fallback.via,
-    };
-  }
-
-  if (!res.ok) throw new Error(`WP REST status=${res.status}`);
-
-  const totalPagesHeader = res.headers.get("X-WP-TotalPages");
-  const totalPages = totalPagesHeader ? Number.parseInt(totalPagesHeader, 10) || null : null;
-  const payload = await res.json();
-  const posts = Array.isArray(payload) ? payload : [];
-
-  const articles = [];
-  let oldestDate = null;
-  for (const post of posts) {
-    const safeUrl = sanitizeHttpsUrl(String(post?.link || post?.url || ""));
-    const title = decodeHtmlText(post?.title?.rendered || "");
-    if (!safeUrl || !title) continue;
-    const rawTimestamp = String(
-      post?.date_gmt || post?.yoast_head_json?.article_published_time || post?.date || ""
-    );
-    const publishedAt = normalizeWpTimestamp(rawTimestamp);
-    const publishedIso = (publishedAt || rawTimestamp || new Date().toISOString()).slice(0, 10);
-    if (!oldestDate || publishedIso < oldestDate) oldestDate = publishedIso;
-    articles.push({
-      url: safeUrl,
-      title,
-      publishedIso,
-      publishedAt,
-      excerpt: decodeHtmlText(post?.excerpt?.rendered || "").slice(0, 400),
-      authorName: decodeHtmlText(post?.author_name || post?.yoast_head_json?.author || "") || null,
-      category: mapWpArticleSectionToBeat(post),
-      thumbnailUrl: sanitizeHttpsUrl(extractThumbnailFromWpPost(post)),
-      source: "Energy Voice",
-    });
-  }
-  return {
-    page: safePage,
-    perPage: safePerPage,
-    totalPages,
-    oldestDate,
-    articles,
-    sourceMode: "wp-rest",
-  };
-}
-
-async function upsertEvArticlesToD1(db, articles) {
-  let insertedCount = 0;
-  for (const art of articles) {
-    let res;
-    try {
-      res = await db
-        .prepare(
-          `INSERT INTO ev_articles (
-            url, title, published_iso, published_at, excerpt,
-            category, source, updated_at, thumbnail_url, author_name
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
-          ON CONFLICT(url) DO UPDATE SET
-            published_at = COALESCE(excluded.published_at, ev_articles.published_at),
-            category = COALESCE(excluded.category, ev_articles.category),
-            thumbnail_url = COALESCE(excluded.thumbnail_url, ev_articles.thumbnail_url),
-            author_name = COALESCE(excluded.author_name, ev_articles.author_name),
-            updated_at = datetime('now')`
-        )
-        .bind(
-          art.url,
-          art.title,
-          art.publishedIso,
-          art.publishedAt || null,
-          art.excerpt || "",
-          art.category || "News",
-          art.source || "Energy Voice",
-          art.thumbnailUrl,
-          art.authorName
-        )
-        .run();
-    } catch {
-      res = await db
-        .prepare(
-          `INSERT INTO ev_articles (
-            url, title, published_iso, excerpt,
-            category, source, updated_at, thumbnail_url, author_name
-          ) VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
-          ON CONFLICT(url) DO UPDATE SET
-            category = COALESCE(excluded.category, ev_articles.category),
-            thumbnail_url = COALESCE(excluded.thumbnail_url, ev_articles.thumbnail_url),
-            author_name = COALESCE(excluded.author_name, ev_articles.author_name),
-            updated_at = datetime('now')`
-        )
-        .bind(
-          art.url,
-          art.title,
-          art.publishedIso,
-          art.excerpt || "",
-          art.category || "News",
-          art.source || "Energy Voice",
-          art.thumbnailUrl,
-          art.authorName
-        )
-        .run();
-    }
-    if (res?.meta?.changes && res.meta.changes > 0) insertedCount += 1;
-  }
-  return insertedCount;
-}
-
-async function syncEnergyVoiceArticlesToD1(env, { page = 1, perPage = 40, afterIso = null } = {}) {
-  const batch = await fetchEnergyVoiceWpPosts({ page, perPage, afterIso });
-  if (!env?.DB) {
-    return {
-      d1Connected: false,
-      sourceMode: batch.sourceMode || "wp-rest",
-      fetched: batch.articles.length,
-      insertedOrUpdated: 0,
-    };
-  }
-  const insertedOrUpdated = await upsertEvArticlesToD1(env.DB, batch.articles);
-  const statusLabel = batch.articles.length > 0 ? batch.sourceMode || "ok" : "empty";
-  await env.DB.prepare(
-    `INSERT INTO feed_sync_state (feed_key, last_synced_at, item_count, status)
-     VALUES ('ev_articles', datetime('now'), ?, ?)
-     ON CONFLICT(feed_key) DO UPDATE SET
-       last_synced_at = datetime('now'),
-       item_count = excluded.item_count,
-       status = excluded.status`
-  )
-    .bind(insertedOrUpdated, statusLabel)
-    .run();
-  return {
-    d1Connected: true,
-    sourceMode: batch.sourceMode || "wp-rest",
-    fetched: batch.articles.length,
-    insertedOrUpdated,
-  };
-}
-
-async function syncFeedsToD1(env, options = {}) {
-  const backfillMode = Boolean(options.backfillDec1);
-  const effectiveFromDate = backfillMode
-    ? normalizeIsoDateParam(options.fromDate, DEFAULT_BACKFILL_FROM_DATE)
-    : null;
-  const runScotScrape =
-    backfillMode || (await shouldRunScotParlScrape(env, Boolean(options.forceScotScrape)));
-  const { radarItems, reportItems, opredFetchedCount, esnzFetchedCount } =
-    await fetchRefinedFeeds({
-      includeScotParl: runScotScrape,
-      fromDateOverride: effectiveFromDate,
-      backfillMode,
-    });
-
-  if (!env?.DB) {
-    return {
-      d1Connected: false,
-      mode: "v1-strict-industrial",
-      radarFetched: radarItems.length,
-      reportsFetched: reportItems.length,
-      opredFetched: opredFetchedCount,
-      esnzFetched: esnzFetchedCount,
-    };
-  }
-
-  const batchLimit = backfillMode ? 300 : 150;
-  const radarInsertedNew = await insertNewOnlyRadarEvents(env.DB, radarItems, batchLimit);
-  const reportsInsertedNew = await insertNewOnlyPolicyReports(env.DB, reportItems, batchLimit);
-
-  const syncSql = `
-    INSERT INTO feed_sync_state (feed_key, last_synced_at, item_count, status)
-    VALUES (?, datetime('now'), ?, ?)
-    ON CONFLICT(feed_key) DO UPDATE SET
-      last_synced_at = datetime('now'),
-      item_count = excluded.item_count,
-      status = excluded.status
-  `;
-  const stmts = [
-    env.DB.prepare(syncSql).bind("radar_events", radarInsertedNew, radarInsertedNew > 0 ? "ok" : "no-new-items"),
-    env.DB.prepare(syncSql).bind("policy_reports", reportsInsertedNew, reportsInsertedNew > 0 ? "ok" : "no-new-items"),
-  ];
-  if (runScotScrape) {
-    stmts.push(
-      env.DB.prepare(syncSql).bind(
-        "scot_parl_daily_scrape",
-        radarItems.filter((i) => i.parliament === "SCOT_PARL").length,
-        "ok"
-      )
-    );
-  }
-  await env.DB.batch(stmts);
-
-  let evArticlesSync = { fetched: 0, insertedOrUpdated: 0, sourceMode: "error" };
-  try {
-    evArticlesSync = await syncEnergyVoiceArticlesToD1(env, {
-      page: 1,
-      perPage: backfillMode ? 60 : 30,
-      afterIso: backfillMode ? "2024-12-21" : null,
-    });
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    console.error(`[syncer-v1] ev_articles sync error=${errMsg}`);
-    try {
-      await env.DB.prepare(syncSql).bind("ev_articles", 0, `error: ${errMsg.slice(0, 80)}`).run();
-    } catch {
-      // Ignore secondary logging error
-    }
-  }
-
-  return {
-    d1Connected: true,
-    mode: "v1-strict-industrial",
-    evArticles: evArticlesSync,
-    scotParlScrapeRan: runScotScrape,
-    radarFetched: radarItems.length,
-    radarInsertedNew,
-    opredFetched: opredFetchedCount,
-    esnzFetched: esnzFetchedCount,
-    reportsFetched: reportItems.length,
-    reportsInsertedNew,
-  };
-}
-
-export default {
-  async scheduled(controller, env, ctx) {
-    const utcHour = new Date(controller.scheduledTime).getUTCHours();
-    ctx.waitUntil(syncFeedsToD1(env, { forceScotScrape: utcHour === 2 }));
-  },
-
-  async fetch(request, env) {
-    try {
-      const url = new URL(request.url);
-      if (url.pathname === "/sync" || url.pathname === "/backfill-dec1") {
-        const result = await syncFeedsToD1(env, {
-          forceScotScrape: url.searchParams.get("forceScotScrape") === "1",
-          backfillDec1:
-            url.pathname === "/backfill-dec1" ||
-            url.searchParams.get("backfillDec1") === "1" ||
-            url.searchParams.get("fromDate") === "2026-12-01",
-          fromDate: url.searchParams.get("fromDate") || DEFAULT_BACKFILL_FROM_DATE,
-        });
-        return new Response(JSON.stringify(result, null, 2), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.pathname === "/backfill-ev") {
-        const result = await syncEnergyVoiceArticlesToD1(env, {
-          page: Number.parseInt(url.searchParams.get("page") || "1", 10) || 1,
-          perPage: Number.parseInt(url.searchParams.get("perPage") || "40", 10) || 40,
-          afterIso: url.searchParams.get("after") || "2024-12-21",
-        });
-        return new Response(JSON.stringify(result, null, 2), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return env.ASSETS ? env.ASSETS.fetch(request) : new Response("OK");
-    } catch (err) {
-      return new Response(
-        JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }, null, 2),
-        { status: 500, headers: { "Content-Type": "application/json" } }
-      );
-    }
-  },
-};
+      const author =
+        decodeHtmlText(
+          entry.match(/<author[^>]*>[\s\S]*?<name[^>]*>([\s\S]*?)<\/name>/i)?.[1] || ""
+        ) || null;
+      const summary = decodeHtmlText(
+        entry.match(/<summary[^>]*>([\s\S]*?)<\/summary>/i)?.[1] ||
+          entry.match(/<content[^>]*>([\s\S]*?)<\/content>/i)?.[1] ||
+          ""

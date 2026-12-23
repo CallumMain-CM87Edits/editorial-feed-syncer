@@ -17,6 +17,74 @@ ALTER TABLE ev_articles ADD COLUMN author_name TEXT;
 ## Security Reminder
 Protect `/sync`, `/backfill-dec1`, and `/backfill-ev` with Cloudflare Access or a shared header check before exposing them broadly.
 
+## 2026-12-23 — Scheduled 403 diagnostic (V1, not V2)
+
+**Evidence:** Native Cloudflare scheduled /30-minute invocation reached Energy Voice
+and got HTTP 403; the same trace contained a separate ESNZ publications
+"operation was aborted" message. The ESNZ adapter uses a six-second abort timer
+and catches its error, returning an empty array. The EV request did not get
+as far as article upserts. The successful manual probe requested three records;
+the normal scheduled job requests 30 without a date filter. Same request
+implementation and headers, different workload and execution context. A 403
+alone cannot distinguish origin permissions, WAF, or bot protection.
+
+### Safe comparison on your existing Worker
+
+This ZIP preserves the original wrangler configuration, D1 binding, static assets
+and GitHub workflow. It is a **diagnostic package, not a production security or
+scheduling migration**. Do not deploy a duplicate Worker using those settings.
+Retain your existing Access controls, use the diagnostic branch, and manually
+import the full ZIP or replace only src/index.js if testing in place.
+
+1. Deploy the updated code. Under Worker Settings > Variables and Secrets, set
+   the ordinary text variable `EV_AUTOMATED_SYNC_PAUSED` to `1`. This stops EV
+   requests by the full automated sync path (including the GitHub /sync call),
+   but does not stop other feeds or remove archived EV rows. Manual protected
+   /backfill-ev remains available; do not use it to bypass denial.
+   Pause the optional GitHub scheduled workflow/HEAD checks for the comparison
+   so they do not make additional upstream requests. Do not add a Cron trigger.
+2. If the publisher's policy permits a controlled diagnostic request, select
+   ONE upcoming regular half-hour slot using the ordinary text variable
+   `EV_CRON_PROBE_AT` (UTC, exactly YYYY-MM-DDTHH:00:00Z or
+   YYYY-MM-DDTHH:30:00Z). Choose a future slot with sufficient time for deployment;
+   avoid the separate 02:00 UTC Scotland trigger. Update the Worker variables
+   and deploy before the selected slot. Only the existing */30 trigger whose
+   scheduledTime falls within this half-hour is selected; the independent
+   Scotland trigger is not changed. The selected regular slot skips other
+   ingestion for that invocation, then the next normal slot resumes other
+   feeds. The window expires automatically; repeated delivery of the same
+   scheduled event is not prevented by a durable lock.
+3. If authorised, compare with one protected manual GET:
+   `/backfill-ev/probe?profile=sync` (no date filter).
+   Verify `probeVersion: ev-rest-cron-probe-2026-12-23`. Both request the exact
+   same URL, headers, three records and eight-second timeout, without D1 or
+   other feeds. Do not keep repeating a denied test.
+4. In Worker Observability > Logs, find "[syncer-v1] EV scheduled read-only probe".
+   Share only the diagnostic object: HTTP status, cfMitigated, cfRay,
+   cfCacheStatus, server, content type/length, upstream URL, duration and counts.
+   The code does not log article samples, response bodies or credentials.
+   Remove the probe-slot variable afterward. Keep the automated EV pause until
+   access is authorised and scheduled incremental operation is verified.
+5. A scheduled 403 with cfMitigated challenge identifies a Cloudflare challenge.
+   Other 403s remain source/access-denial evidence; CF-Ray alone does not prove
+   WAF. Stop and raise with the publisher, supplying Ray ID/timestamp.
+   If 200, it establishes that small scheduled requests can work; only with
+   permission, move to a staged bounded incremental sync and measure quotas.
+   Do not suddenly increase page size or resume bulk requests.
+
+No additional service, paid plan, secret, DB migration or new Cron trigger.
+Improved normal failure logging includes the same safe response diagnostics.
+The pause does not overwrite the last published archive or last good sync state;
+Hub freshness UI must still be checked (V2 requirement). No fix to existing
+per-row writes, ESNZ timeout or other adapters in this diagnostic.
+
+Offline verification: node --check src/index.js; node --test tests/ev-api.test.mjs
+(23 passing synthetic/mocked tests, including exact manual/Cron request match,
+scheduled 403 with no fallback/D1, expiry and pause, normal 30-post request).
+No live deployment, source requests or D1 writes were made by this test suite.
+Rollback: restore yesterday's index.js and remove the diagnostic variables;
+keep EV automation paused by an agreed safe method if access still denied.
+
 ## 2026-12-22 — V1 diagnostic patch (not the V2 rebuild)
 
 This patch is based on the supplied `editorial-feed-syncer-main (1).zip`. The original
@@ -49,7 +117,7 @@ separate header checks to Energy Voice and invokes `/sync`.
    https://editorial-feed-syncer.callun-main.workers.dev/backfill-ev/probe
    ```
 
-   The response should contain `probeVersion: "ev-rest-probe-2026-12-22"`,
+   The response should contain the current build marker `probeVersion: "ev-rest-cron-probe-2026-12-23"`,
    `dryRun: true`, `d1Writes: 0`, `fallbackAttempted: false`, and either
    `ok: true` with `upstreamStatus: 200` and accepted article count, or an explicit
    upstream status/error. The test runs one GET, max three requested posts;

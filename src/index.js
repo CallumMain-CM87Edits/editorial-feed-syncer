@@ -9,7 +9,7 @@ const EV_WP_ENDPOINT = "https://www.energyvoice.com/wp-json/wp/v2/posts";
 const EV_WP_PROBE_FIELDS = "id,date_gmt,modified_gmt,link,title,status";
 const EV_WP_SYNC_FIELDS =
   "id,date,date_gmt,modified_gmt,status,link,url,title,excerpt,author_name,featured_image_url,yoast_head_json";
-const EV_WP_PROBE_VERSION = "ev-rest-probe-2026-12-22";
+const EV_WP_PROBE_VERSION = "ev-rest-cron-probe-2026-12-23";
 const EV_WP_TIMEOUT_MS = 8000;
 const EV_WP_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -1678,7 +1678,12 @@ function buildEvWpUrl({ page = 1, perPage = 40, afterIso = null,
 async function requestEvWpJson(url) {
   const details = {
     upstreamUrl: url,
+    requestUrlLength: url.length,
     upstreamStatus: null,
+    cfRay: null,
+    cfCacheStatus: null,
+    server: null,
+    responseContentLength: null,
     contentType: null,
     cfMitigated: null,
     retryAfter: null,
@@ -1703,9 +1708,14 @@ async function requestEvWpJson(url) {
       redirect: "manual",
     });
     details.upstreamStatus = response.status;
-    details.contentType = response.headers.get("Content-Type");
-    details.cfMitigated = response.headers.get("cf-mitigated");
-    details.retryAfter = response.headers.get("Retry-After");
+    const safeHeader = name => response.headers.get(name)?.slice(0, 256) ?? null;
+    details.contentType = safeHeader("Content-Type");
+    details.cfMitigated = safeHeader("cf-mitigated");
+    details.retryAfter = safeHeader("Retry-After");
+    details.cfRay = safeHeader("CF-Ray");
+    details.cfCacheStatus = safeHeader("CF-Cache-Status");
+    details.server = safeHeader("Server");
+    details.responseContentLength = safeHeader("Content-Length");
     const pages = response.headers.get("X-WP-TotalPages");
     details.totalPages = pages != null && /^\d+$/.test(pages) ? Number(pages) : null;
     if (details.cfMitigated?.toLowerCase() === "challenge" || [401, 403].includes(response.status)) {
@@ -2018,7 +2028,12 @@ async function syncFeedsToD1(env, options = {}) {
   await env.DB.batch(stmts);
 
   let evArticlesSync = { fetched: 0, insertedOrUpdated: 0, sourceMode: "error" };
-  try {
+  // Optional operator pause: skip EV only in the automated/full-sync path.
+  // Explicit, protected manual /backfill-ev and read-only probe still available.
+  if (env.EV_AUTOMATED_SYNC_PAUSED === "1") {
+    evArticlesSync.sourceMode = "paused";
+    console.log("[syncer-v1] EV automated sync paused; preserving existing archive");
+  } else try {
     evArticlesSync = await syncEnergyVoiceArticlesToD1(env, {
       page: 1,
       perPage: backfillMode ? 60 : 30,
@@ -2028,7 +2043,12 @@ async function syncFeedsToD1(env, options = {}) {
     const errMsg = err instanceof Error ? err.message : String(err);
     evArticlesSync = { ...evArticlesSync, error: errMsg, errorCode: err.code || "sync_error",
       diagnostic: err.diagnostic || null };
-    console.error(`[syncer-v1] ev_articles sync error=${errMsg}`);
+    console.error("[syncer-v1] ev_articles sync failed", {
+      errorCode: err.code || "sync_error",
+      // Only known public query parameters and bounded response headers.
+      diagnostic: err.diagnostic || null,
+      message: errMsg.slice(0, 160),
+    });
     try {
       await env.DB.prepare(syncSql).bind("ev_articles", 0, `error: ${errMsg.slice(0, 80)}`).run();
     } catch {
@@ -2050,8 +2070,37 @@ async function syncFeedsToD1(env, options = {}) {
   };
 }
 
+// Opt-in comparison with the exact manual sync-profile probe. No new Cron trigger.
+// The configured UTC half-hour slot expires automatically; no persistent lock,
+// so repeated delivery of the same scheduled event is not strictly once-only.
+function isEvCronProbeSlot(controller, env) {
+  const raw = env?.EV_CRON_PROBE_AT;
+  if (controller.cron !== "*/30 * * * *" ||
+      typeof raw !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:(00|30):00Z$/.test(raw)) return false;
+  const target = Date.parse(raw);
+  if (!Number.isFinite(target) || new Date(target).toISOString().replace(".000Z", "Z") !== raw) return false;
+  const actual = Number(controller.scheduledTime);
+  return Number.isFinite(actual) && actual >= target && actual < target + 30 * 60 * 1000;
+}
+
+async function scheduledEvProbe(controller) {
+  const result = await probeEvWpApi({ profile: "sync" });
+  // Do not log titles, links to individual articles, bodies or any credentials.
+  const { sample, ...summary } = result;
+  const log = result.ok ? console.log : console.error;
+  log("[syncer-v1] EV scheduled read-only probe", {
+    trigger: "scheduled", cron: controller.cron,
+    scheduledTime: new Date(controller.scheduledTime).toISOString(),
+    otherFeedsSkipped: true, ...summary,
+  });
+}
+
 export default {
   async scheduled(controller, env, ctx) {
+    if (isEvCronProbeSlot(controller, env)) {
+      ctx.waitUntil(scheduledEvProbe(controller));
+      return;
+    }
     const utcHour = new Date(controller.scheduledTime).getUTCHours();
     ctx.waitUntil(syncFeedsToD1(env, { forceScotScrape: utcHour === 2 }));
   },

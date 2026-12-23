@@ -199,10 +199,121 @@ test("new dedicated probe path is read-only even without dryRun; reports build m
   const result = await worker.fetch(new Request(base + "/probe"), neverDb);
   const body = await result.json();
   assert.equal(result.status, 200);
-  assert.equal(body.probeVersion, "ev-rest-probe-2026-12-22");
+  assert.equal(body.probeVersion, "ev-rest-cron-probe-2026-12-23");
   assert.equal(body.d1Writes, 0);
   assert.equal(calls.length, 1);
   const invalid = await worker.fetch(new Request(base + "/probe", { method: "POST" }), neverDb);
   assert.equal(invalid.status, 405);
   assert.equal(calls.length, 1);
+});
+
+const testSlot = "2026-12-23T10:00:00Z";
+async function scheduledRoute(t, response, { offsetMs = 0 } = {}) {
+  const calls = stub(t, response);
+  const logs = [];
+  t.mock.method(console, "log", (...args) => logs.push(args));
+  t.mock.method(console, "error", (...args) => logs.push(args));
+  const env = Object.defineProperty({ EV_CRON_PROBE_AT: testSlot,
+    EV_AUTOMATED_SYNC_PAUSED: "1" }, "DB", {
+      get() { throw new Error("A scheduled dry run must not touch D1"); },
+  });
+  const pending = [];
+  await worker.scheduled({ cron: "*/30 * * * *",
+    scheduledTime: Date.parse(testSlot) + offsetMs }, env,
+    { waitUntil(promise) { pending.push(promise); } });
+  assert.equal(pending.length, 1);
+  await Promise.all(pending);
+  assert.equal(calls.length, 1);
+  const params = new URL(calls[0].url).searchParams;
+  assert.equal(params.get("per_page"), "3");
+  assert.equal(params.get("status"), "publish");
+  assert.equal(params.get("after"), null);
+  assert.equal(params.get("modified_after"), null);
+  assert.equal(logs.length, 1);
+  const result = logs[0][1];
+  assert.equal(result.otherFeedsSkipped, true);
+  assert.equal(result.d1Writes, 0);
+  assert.equal(result.fallbackAttempted, false);
+  assert.equal(result.sample, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /Updated test title|private error page/);
+  return { result, calls };
+}
+
+test("scheduled probe matches the HTTP sync profile exactly, even with delayed invocation", async t => {
+  const result = await scheduledRoute(t, json([wp], 200, { "CF-Ray": "synthetic-ray",
+    "CF-Cache-Status": "MISS" }), { offsetMs: 34_000 });
+  assert.equal(result.result.ok, true);
+  assert.equal(result.result.cfRay, "synthetic-ray");
+  assert.equal(result.result.cfCacheStatus, "MISS");
+  // Compare URL and actual request headers from the live manual route implementation.
+  const scheduledCall = result.calls[0];
+  const manualCalls = stub(t, json([wp]));
+  await route("?dryRun=1&profile=sync");
+  assert.equal(manualCalls.length, 1);
+  assert.equal(scheduledCall.url, manualCalls[0].url);
+  assert.deepEqual(scheduledCall.options.headers, manualCalls[0].options.headers);
+  assert.equal(scheduledCall.options.redirect, manualCalls[0].options.redirect);
+});
+
+test("scheduled 403 logs upstream metadata, no D1, no fallback, no response body", async t => {
+  const { result } = await scheduledRoute(t, new Response("private error page", {
+    status: 403, headers: { "Content-Type": "text/html",
+      "CF-Ray": "test-ray", "cf-mitigated": "challenge" },
+  }));
+  assert.equal(result.ok, false);
+  assert.equal(result.errorCode, "access_denied");
+  assert.equal(result.upstreamStatus, 403);
+  assert.equal(result.cfRay, "test-ray");
+  assert.equal(result.cfMitigated, "challenge");
+});
+
+function fullSyncDb() {
+  const writes = [];
+  return { writes, DB: {
+    prepare(sql) {
+      return {
+        async first() { return { last_synced_at: new Date().toISOString().slice(0, 19).replace("T", " ") }; },
+        bind(...values) {
+          return { async run() { writes.push({ sql, values }); return { meta: { changes: 1 } }; } };
+        },
+      };
+    },
+    async batch() { return []; },
+  } };
+}
+async function runScheduledEvent(worker, event, env) {
+  const pending = [];
+  await worker.scheduled(event, env, { waitUntil(promise) { pending.push(promise); } });
+  await Promise.all(pending);
+}
+
+test("expired slot and automatic pause do not block other feeds or query EV", async t => {
+  const calls = stub(t, () => new Response("", { status: 503 }));
+  const { DB, writes } = fullSyncDb();
+  await runScheduledEvent(worker, { cron: "*/30 * * * *",
+    scheduledTime: Date.parse(testSlot) + 30 * 60 * 1000 },
+    { DB, EV_CRON_PROBE_AT: testSlot, EV_AUTOMATED_SYNC_PAUSED: "1" });
+  assert.ok(calls.some(call => call.url.includes("committees-api.parliament.uk")));
+  assert.ok(!calls.some(call => call.url.includes("energyvoice.com")));
+  assert.ok(!writes.some(row => row.sql.includes("ev_articles") || row.values.includes("ev_articles")));
+});
+
+test("normal cron still uses 30 posts and logs 403 diagnostics without fallback", async t => {
+  const calls = stub(t, url => String(url).includes("energyvoice.com")
+    ? new Response("private error page", { status: 403,
+        headers: { "CF-Ray": "cron-ray", "Content-Type": "text/html" } })
+    : new Response("", { status: 503 }));
+  const logs = [];
+  t.mock.method(console, "error", (...args) => logs.push(args));
+  const { DB, writes } = fullSyncDb();
+  await runScheduledEvent(worker, { cron: "*/30 * * * *",
+    scheduledTime: Date.parse(testSlot) }, { DB });
+  const evCalls = calls.filter(call => call.url.includes("energyvoice.com"));
+  assert.equal(evCalls.length, 1);
+  assert.equal(new URL(evCalls[0].url).searchParams.get("per_page"), "30");
+  const log = logs.find(row => row[0].includes("ev_articles sync failed"));
+  assert.equal(log[1].diagnostic.cfRay, "cron-ray");
+  assert.equal(log[1].diagnostic.upstreamStatus, 403);
+  assert.doesNotMatch(JSON.stringify(log), /private error page/);
+  assert.ok(!writes.some(row => row.sql.includes("INSERT INTO ev_articles")));
 });
